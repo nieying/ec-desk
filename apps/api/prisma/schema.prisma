@@ -1,0 +1,320 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model Organization {
+  id              String   @id
+  name            String
+  roleType        String
+  buyerType       String?
+  creditLimitUsd  Float?
+  usedCreditUsd   Float?
+  allowedProducts Json?
+  allowedIssuers  Json?
+  contactEmail    String
+  status          String
+}
+
+model EndClient {
+  id               String  @id
+  buyerOrgId       String
+  name             String
+  clientType       String
+  riskLevel        String
+  isPI             Boolean
+  custodianOrgId   String
+  custodianAccount String
+  advisorUserId    String?
+  advisorName      String
+  ibOrgId          String?
+  ibRebateBps      Int?
+}
+
+model Role {
+  code                 String  @id
+  side                 String
+  name                 String
+  description          String
+  permissions          Json
+  canViewInternalPrice Boolean @default(false)
+  defaultDataScope     String  @default("org")
+  isSystem             Boolean @default(true)
+  users                User[]
+}
+
+model User {
+  id                  String           @id
+  email               String           @unique
+  passwordHash        String
+  displayName         String
+  orgId               String
+  side                String
+  roleCode            String
+  role                Role             @relation(fields: [roleCode], references: [code])
+  dataScope           String           @default("org")
+  coveredOrgIds       Json?
+  status              String           @default("active")
+  mustChangePassword  Boolean          @default(false)
+  totpEnabled         Boolean          @default(false)
+  totpSecret          String?
+  failedLoginAttempts Int              @default(0)
+  lockedUntil         DateTime?
+  lastLoginAt         String?
+  createdAt           String
+  refreshSessions     RefreshSession[]
+}
+
+model RefreshSession {
+  id        String    @id
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  userAgent String?
+  ip        String?
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt String
+}
+
+model ParamAtom {
+  id           String  @id
+  key          String  @unique
+  backendKey   String
+  title        String
+  group        String
+  valueType    String
+  options      Json
+  suffix       String
+  pattern      String
+  defaultValue String
+  custom       Boolean
+  sortOrder    Int     @default(0)
+}
+
+model ProductDef {
+  id        String  @id
+  code      String  @unique
+  name      String
+  category  String
+  paramIds  Json
+  quote     Json
+  custom    Boolean
+  sortOrder Int     @default(0)
+}
+
+model RfqRequest {
+  id                String        @id
+  code              String        @unique
+  buyerOrgId        String
+  buyerOrgName      String
+  advisorName       String
+  endClientId       String
+  endClientName     String
+  discloseEndClient Boolean
+  productId         String
+  productCode       String
+  productName       String
+  solveKey          String
+  solveTitle        String
+  solveSuffix       String
+  notional          Float
+  currency          String
+  terms             Json
+  status            String
+  claimedByDesk     String?
+  releasedQuoteId   String?
+  createdAt         String
+  seq               Int           @default(autoincrement())
+  issuerQuotes      IssuerQuote[]
+}
+
+model IssuerQuote {
+  id           String     @id
+  rfqId        String
+  rfq          RfqRequest @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  issuerOrgId  String
+  issuerName   String
+  status       String
+  nakedValue   Float?
+  uf           Float?
+  grossMargin  Float?
+  clientPrice  Float?
+  rejectReason String?
+  validUntil   String?
+  updatedAt    String
+}
+
+model DailyQuote {
+  id          String  @id
+  productCode String
+  productName String
+  underlying  String
+  currency    String
+  tenor       String
+  solveKey    String
+  solveTitle  String
+  terms       Json
+  issuerOrgId String
+  issuerName  String
+  nakedValue  Float
+  uf          Float
+  clientPrice Float
+  published   Boolean
+  validDate   String
+}
+
+model MarketplaceListing {
+  id              String      @id
+  code            String      @unique
+  sourceType      String
+  sourceId        String
+  initiatorName   String
+  productCode     String
+  productName     String
+  underlying      String
+  currency        String
+  issuerOrgId     String
+  issuerName      String
+  clientNotePrice Float
+  denomination    Float
+  minSize         Float
+  maxSize         Float
+  deadline        String
+  terms           Json
+  status          String
+  delistReason    String?
+  delistNote      String?
+  createdAt       String
+  seq             Int         @default(autoincrement())
+  joins           JoinOrder[]
+}
+
+model JoinOrder {
+  id               String             @id
+  listingId        String
+  listing          MarketplaceListing @relation(fields: [listingId], references: [id], onDelete: Cascade)
+  buyerOrgId       String
+  buyerOrgName     String
+  endClientId      String?
+  endClientName    String?
+  amount           Float
+  units            Int
+  lockedNotePrice  Float
+  status           String
+  rejectReasonType String?
+  rejectNote       String?
+  orderId          String?
+  createdAt        String
+}
+
+model TradeOrder {
+  id                  String  @id
+  code                String  @unique
+  source              String
+  rfqId               String?
+  listingId           String?
+  buyerOrgId          String
+  buyerOrgName        String
+  endClientId         String
+  endClientName       String
+  custodianOrgId      String
+  custodianName       String
+  issuerOrgId         String
+  issuerName          String
+  productCode         String
+  productName         String
+  currency            String
+  notional            Float
+  solveKey            String
+  clientPrice         Float
+  previousClientPrice Float?
+  nakedPrice          Float
+  uf                  Float
+  grossMargin         Float
+  ibOrgId             String?
+  ibRebateBps         Int
+  terms               Json
+  isin                String?
+  valoren             String?
+  approvalRequired    Boolean
+  riskBlockedReason   String?
+  status              String
+  createdAt           String
+  seq                 Int     @default(autoincrement())
+}
+
+model LifecyclePosition {
+  id                  String           @id
+  code                String           @unique
+  orderId             String
+  isin                String
+  valoren             String?
+  productCode         String
+  productName         String
+  underlying          String
+  currency            String
+  notional            Float
+  initialPrice        Float
+  strikePct           Float
+  koPct               Float?
+  koStepdownPct       Float?
+  kiType              String
+  kiPct               Float?
+  couponBarrierPct    Float?
+  couponType          String?
+  couponRatePa        Float?
+  leveragePct         Float?
+  guaranteedPeriods   Int
+  totalPeriods        Int
+  currentPeriod       Int
+  kiTriggered         Boolean
+  missedPeriods       Int
+  accruedCouponAmount Float
+  paidCouponAmount    Float
+  accumulatedShares   Int
+  status              String
+  buyerOrgId          String
+  buyerOrgName        String
+  endClientId         String
+  endClientName       String
+  custodianName       String
+  calcAgentOrgId      String
+  calcAgentName       String
+  nextObservationDate String
+  terms               Json
+  seq                 Int              @default(autoincrement())
+  events              LifecycleEvent[]
+}
+
+model LifecycleEvent {
+  id                  String            @id
+  positionId          String
+  position            LifecyclePosition @relation(fields: [positionId], references: [id], onDelete: Cascade)
+  date                String
+  type                String
+  observedPrice       Float
+  summary             String
+  cashAmount          Float
+  sharesCount         Int?
+  verifiedByCalcAgent Boolean
+}
+
+model AuditLog {
+  id          String  @id
+  actorUserId String?
+  actorEmail  String?
+  actorRole   String?
+  actorSide   String
+  actorOrgId  String
+  action      String
+  targetType  String
+  targetId    String
+  detail      String
+  ip          String?
+  createdAt   String
+}

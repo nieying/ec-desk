@@ -38,7 +38,7 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a class="current" href="01-order.html">订单</a></li><li><a href="02-lifecycle.html">存续</a></li></ul></nav>
+    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a href="../marketplace.html">Marketplace</a></li><li><a class="current" href="01-order.html">订单</a></li><li><a href="02-lifecycle.html">存续</a></li></ul></nav>
     <main><article>
       <h1>订单</h1>
       <p>订单是买方接受某一家对客价之后的承诺。询价到释放报价为止，见 <a href="../quotation/01-background.html">询价</a>。起息之后的观察、票息、敲出和到期，见 <a href="02-lifecycle.html">存续</a>。谁能下单、谁能审批，见 <a href="../01-user-roles.html">用户角色</a>。</p>
@@ -75,6 +75,7 @@ tr:last-child td { border-bottom: 0; }
         <tr><td>询价接受</td><td>买方接受分销台释放的某一家对客价</td><td>成交并起息后，按这套条款开始观察</td></tr>
         <tr><td>外面已经谈妥</td><td>电话或邮件里条款和价格都定了，再记进订单</td><td>同样从起息开始。少了一次系统里的多家比价</td></tr>
         <tr><td>已发行票据再卖出</td><td>条款和 ISIN 来自一张已经在存续中的票据</td><td>买方买的是剩余期限，观察日接着原来的日历走，不重新询一个求解项</td></tr>
+        <tr><td>跟单里的一笔拼单被接受</td><td>条款来自市场上的那份跟单，对客价是这笔记下的票面价</td><td>名义金额是这笔拼单的金额。多笔拼单各成一张订单。见 <a href="../marketplace.html">Marketplace</a></td></tr>
       </tbody></table></div>
       <p>成交之后，交易台不再改这张单的价格。存续运营跟踪观察日，收入岗位按这笔 UF 和返佣记账。官方敲出水平和票息金额以发行商担任的计算代理人为准。</p>
     </article></main>

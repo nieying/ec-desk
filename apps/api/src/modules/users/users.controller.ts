@@ -1,0 +1,74 @@
+import {Body, Controller, Get, Inject, Param, Patch, Post, Query} from '@nestjs/common';
+import type {AuthUser, DataScope, RoleCode} from '@ec-desk/shared';
+import {CurrentUser, RequirePermissions} from '../../common/auth.decorators';
+import {SessionCtx, type AuthenticatedSession} from '../../common/session';
+import {UsersService} from './users.service';
+
+@Controller()
+export class UsersController {
+  constructor(@Inject(UsersService) private readonly users: UsersService) {}
+
+  @Get('roles')
+  @RequirePermissions('user:read', 'user:manage')
+  listRoles(@CurrentUser() user: AuthUser) {
+    return this.users.listRoles(user);
+  }
+
+  @Get('users')
+  @RequirePermissions('user:read', 'user:manage')
+  listUsers(@CurrentUser() user: AuthUser) {
+    return this.users.listUsers(user);
+  }
+
+  @Post('users')
+  @RequirePermissions('user:manage')
+  createUser(
+    @SessionCtx() session: AuthenticatedSession,
+    @Body()
+    body: {
+      email: string;
+      displayName: string;
+      orgId?: string;
+      roleCode: RoleCode;
+      dataScope?: DataScope;
+      coveredOrgIds?: string[];
+    },
+  ) {
+    return this.users.createUser(session, body);
+  }
+
+  @Patch('users/:id')
+  @RequirePermissions('user:manage')
+  updateUser(
+    @SessionCtx() session: AuthenticatedSession,
+    @Param('id') id: string,
+    @Body()
+    body: {
+      displayName?: string;
+      roleCode?: RoleCode;
+      dataScope?: DataScope;
+      coveredOrgIds?: string[];
+      status?: 'active' | 'disabled';
+    },
+  ) {
+    return this.users.updateUser(session, id, body);
+  }
+
+  @Post('users/:id/reset-password')
+  @RequirePermissions('user:manage')
+  resetPassword(@SessionCtx() session: AuthenticatedSession, @Param('id') id: string) {
+    return this.users.resetUserPassword(session, id);
+  }
+
+  @Post('users/:id/reset-2fa')
+  @RequirePermissions('user:manage')
+  resetTotp(@SessionCtx() session: AuthenticatedSession, @Param('id') id: string) {
+    return this.users.resetUserTotp(session, id);
+  }
+
+  @Get('audit-logs')
+  @RequirePermissions('audit:read')
+  listAuditLogs(@Query('limit') limit?: string) {
+    return this.users.listAuditLogs(limit ? Number(limit) : 100);
+  }
+}
