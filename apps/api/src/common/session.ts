@@ -9,11 +9,6 @@ export interface AuthenticatedSession extends ActiveSession {
 export function buildSessionFromUser(user: AuthUser, ip?: string): AuthenticatedSession {
   const seatMap: Record<string, ActiveSession['deskSeat']> = {
     desk_trader: '交易台',
-    desk_sales: '覆盖销售',
-    desk_ops: '存续运营',
-    desk_control: '合规风控',
-    desk_finance: '收入财务',
-    desk_product: '交易台',
     desk_admin: '交易台',
   };
   return {

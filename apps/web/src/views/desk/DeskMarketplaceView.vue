@@ -7,13 +7,14 @@
       </div>
     </div>
 
-    <div class="list-stack">
+    <TableSkeleton v-if="saas.backend.loading && !saas.listings.length" mode="cards" :rows="3" />
+    <div v-else class="list-stack">
       <div v-for="item in saas.listings" :key="item.id" class="card-panel">
         <div class="row-top">
           <div>
             <span class="mono">{{ item.code }}</span> · <strong>{{ item.productName }} · {{ item.underlying }}</strong>
             <div class="hint">
-              发行商 {{ item.issuerName }} · 当前对客票面价 {{ item.clientNotePrice }}% · 面额 {{ item.denomination.toLocaleString() }}
+              发行商 {{ saas.issuerLabel(item.issuerOrgId, item.issuerName) }} · 当前对客票面价 {{ item.clientNotePrice }}% · 面额 {{ item.denomination.toLocaleString() }}
             </div>
           </div>
           <div class="actions">
@@ -21,39 +22,54 @@
               {{ statusText(item.status) }}
             </span>
             <button
-              v-if="item.status === 'pending_confirm'"
-              class="teal-btn"
+              v-if="auth.can('marketplace:manage') && item.status === 'pending_confirm'"
+              class="teal-btn btn-sm"
               type="button"
+              data-testid="btn-confirm-listing-deal"
               @click="confirmDeal(item.id)"
             >
               确认成单
             </button>
-            <button v-if="item.status !== 'delisted'" class="ghost" type="button" @click="openManage(item)">
+            <button
+              v-if="auth.can('marketplace:manage') && item.status !== 'delisted'"
+              class="ghost btn-sm"
+              type="button"
+              @click="openManage(item)"
+            >
               改价 / 调面额 / 下架
             </button>
           </div>
         </div>
 
-        <div class="price-box">
-          <div class="metric">
-            <small>待处理金额</small>
-            <strong class="amber">{{ prog(item).pendingAmount.toLocaleString() }}</strong>
+        <div class="mkt-hero-grid">
+          <div class="mkt-price-pair">
+            <div class="metric">
+              <small>当前对客票面价</small>
+              <strong class="teal mono">{{ item.clientNotePrice }}%</strong>
+            </div>
+            <div class="metric">
+              <small>每张面额</small>
+              <strong class="mono">{{ item.denomination.toLocaleString() }} {{ item.currency }}</strong>
+            </div>
           </div>
-          <div class="metric">
-            <small>已接受金额</small>
-            <strong class="teal">{{ prog(item).acceptedAmount.toLocaleString() }}</strong>
-          </div>
-          <div class="metric">
-            <small>募集进度 / 最小发行额</small>
-            <strong>{{ prog(item).raisedAmount.toLocaleString() }} / {{ item.minSize.toLocaleString() }}</strong>
-          </div>
-          <div class="metric">
-            <small>最大募集上限</small>
-            <strong>{{ item.maxSize.toLocaleString() }}</strong>
-          </div>
+
+          <RaiseProgressWidget
+            :accepted-amount="prog(item).acceptedAmount"
+            :pending-amount="prog(item).pendingAmount"
+            :min-size="item.minSize"
+            :max-size="item.maxSize"
+            :currency="item.currency"
+            :delisted="item.status === 'delisted'"
+          />
         </div>
 
-        <div class="table-wrap">
+        <div v-if="termChips(item).length" class="chips" style="margin-top: 10px">
+          <span v-for="chip in termChips(item)" :key="chip.key" class="chip">
+            {{ chip.label }} · <strong>{{ chip.value }}</strong>
+          </span>
+        </div>
+
+        <div class="table-wrap" style="margin-top: 12px">
           <table class="data-table">
             <thead>
               <tr>
@@ -72,11 +88,20 @@
                 </td>
                 <td class="mono">{{ j.amount.toLocaleString() }} ({{ j.units }} 张)</td>
                 <td class="mono">{{ j.lockedNotePrice }}%</td>
-                <td><span class="badge" :class="j.status === 'accepted' ? 'teal' : j.status === 'pending' ? 'amber' : 'danger'">{{ j.status }}</span></td>
+                <td><span class="badge" :class="joinClass(j.status)">{{ joinText(j.status) }}</span></td>
                 <td>
-                  <div v-if="j.status === 'pending' && item.status !== 'delisted'" class="actions">
-                    <button class="teal-btn" type="button" @click="review(item.id, j.id, 'accept')">接受并生成订单</button>
-                    <button class="ghost danger" type="button" @click="review(item.id, j.id, 'reject')">拒绝(价格变动)</button>
+                  <div v-if="auth.can('marketplace:manage') && j.status === 'pending' && item.status !== 'delisted'" class="actions">
+                    <button
+                      class="teal-btn btn-sm"
+                      type="button"
+                      data-testid="btn-accept-join"
+                      @click="review(item.id, j.id, 'accept')"
+                    >
+                      接受并生成订单
+                    </button>
+                    <button class="ghost danger btn-sm" type="button" @click="review(item.id, j.id, 'reject')">
+                      拒绝(价格变动)
+                    </button>
                   </div>
                   <span v-else class="hint">{{ j.orderId ? '已生成订单' : j.rejectNote || '-' }}</span>
                 </td>
@@ -88,30 +113,36 @@
           </table>
         </div>
       </div>
+
+      <div v-if="!saas.listings.length" class="card-panel empty">暂无 Marketplace 跟单记录</div>
     </div>
 
     <!-- 跟单治理抽屉：调面额 / 改价 / 6种原因下架 -->
-    <div v-if="manageTarget" class="sheet-backdrop" @click="manageTarget = null"></div>
+    <div v-if="manageTarget" class="sheet-backdrop" @click="manageTargetId = ''"></div>
     <aside v-if="manageTarget" class="sheet">
       <h2>管理跟单 · {{ manageTarget.code }}</h2>
+      <p class="hint">
+        当前票面价 <strong class="mono">{{ manageTarget.clientNotePrice }}%</strong> ·
+        面额 <strong class="mono">{{ manageTarget.denomination.toLocaleString() }}</strong>
+      </p>
 
-      <div class="field">
+      <div class="field" style="margin-top: 12px">
         <span>修改最新对客票面价（%）— 已写下拼单不追溯</span>
         <div class="actions">
-          <el-input v-model.number="newPrice" type="number" step="0.1" style="width: 140px" />
-          <button class="ghost" type="button" @click="savePrice">更新票面价</button>
+          <el-input v-model.number="newPrice" type="number" step="0.1" style="width: 150px" />
+          <button class="ghost btn-sm" type="button" @click="savePrice">更新票面价</button>
         </div>
       </div>
 
-      <div class="field" style="margin-top: 16px">
+      <div class="field" style="margin-top: 14px">
         <span>修改每张面额（成单前有拼单时仅可改小且须整除）</span>
         <div class="actions">
-          <el-input v-model.number="newDenom" type="number" style="width: 140px" />
-          <button class="ghost" type="button" @click="saveDenom">修改面额并重算张数</button>
+          <el-input v-model.number="newDenom" type="number" style="width: 150px" />
+          <button class="ghost btn-sm" type="button" @click="saveDenom">修改面额并重算张数</button>
         </div>
       </div>
 
-      <div class="field" style="margin-top: 22px; border-top: 1px dashed var(--line); padding-top: 14px">
+      <div class="field" style="margin-top: 20px; border-top: 1px dashed var(--line); padding-top: 14px">
         <span>下架跟单（关闭待处理拼单）</span>
         <el-select v-model="delistReason" style="width: 100%">
           <el-option label="主动撤回（备注不外展）" value="manual_withdraw" />
@@ -122,27 +153,53 @@
           <el-option label="已过期（已成单则不改状态）" value="expired" />
         </el-select>
         <el-input v-model="delistNote" placeholder="下架备注" style="margin-top: 8px" />
-        <button class="solid" style="margin-top: 10px" type="button" @click="doDelist">执行下架</button>
+        <div style="margin-top: 10px">
+          <button class="solid btn-sm" type="button" @click="doDelist">执行下架</button>
+        </div>
+      </div>
+
+      <div class="sheet-actions">
+        <span></span>
+        <button class="ghost" type="button" @click="manageTargetId = ''">关闭</button>
       </div>
     </aside>
   </div>
 </template>
 
 <script setup lang="ts">
-import {ref} from 'vue';
+import {computed, ref} from 'vue';
 import {ElMessage} from 'element-plus';
-import {calcListingProgress, type DelistReason, type ListingStatus, type MarketplaceListing} from '@ec-desk/shared';
+import {
+  calcListingProgress,
+  type DelistReason,
+  type JoinOrderStatus,
+  type ListingStatus,
+  type MarketplaceListing,
+} from '@ec-desk/shared';
+import {useAuthStore} from '@/stores/auth';
+import {useCatalog} from '@/stores/catalog';
 import {useSaasStore} from '@/stores/saas';
+import {formatTermChips} from '@/utils/formatTerms';
+import RaiseProgressWidget from '@/components/RaiseProgressWidget.vue';
+import TableSkeleton from '@/components/TableSkeleton.vue';
 
+const auth = useAuthStore();
 const saas = useSaasStore();
-const manageTarget = ref<MarketplaceListing | null>(null);
+const catalog = useCatalog();
+const manageTargetId = ref('');
 const newPrice = ref(99);
 const newDenom = ref(50_000);
 const delistReason = ref<DelistReason>('manual_withdraw');
 const delistNote = ref('');
 
+const manageTarget = computed(() => saas.listings.find((l) => l.id === manageTargetId.value) ?? null);
+
 function prog(item: MarketplaceListing) {
   return calcListingProgress(item);
+}
+
+function termChips(item: MarketplaceListing) {
+  return formatTermChips(item.terms, item.productCode, catalog.products, catalog.params);
 }
 
 async function review(listingId: string, joinId: string, decision: 'accept' | 'reject') {
@@ -169,9 +226,10 @@ async function confirmDeal(listingId: string) {
 }
 
 function openManage(item: MarketplaceListing) {
-  manageTarget.value = item;
+  manageTargetId.value = item.id;
   newPrice.value = item.clientNotePrice;
   newDenom.value = item.denomination;
+  delistNote.value = '';
 }
 
 async function savePrice() {
@@ -199,7 +257,7 @@ async function doDelist() {
   try {
     await saas.delistListing(manageTarget.value.id, delistReason.value, delistNote.value);
     ElMessage.success('已处理下架指令');
-    manageTarget.value = null;
+    manageTargetId.value = '';
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '下架失败');
   }
@@ -207,5 +265,22 @@ async function doDelist() {
 
 function statusText(s: ListingStatus) {
   return {active: '拼单中', pending_confirm: '待成单', confirmed: '已成单', delisted: '已下架'}[s];
+}
+
+function joinText(s: JoinOrderStatus) {
+  return {
+    pending: '待审核',
+    accepted: '已接受',
+    rejected: '已拒绝',
+    closed: '已关闭',
+    invalidated: '已失效',
+    expired: '已过期',
+  }[s];
+}
+
+function joinClass(s: JoinOrderStatus) {
+  if (s === 'accepted') return 'teal';
+  if (s === 'pending') return 'amber';
+  return 'danger';
 }
 </script>

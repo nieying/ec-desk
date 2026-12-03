@@ -184,7 +184,7 @@ export function verifyTotpCode(
   return false;
 }
 
-export function buildOtpAuthUri(email: string, secret: string, issuer = 'EasyConnect'): string {
+export function buildOtpAuthUri(email: string, secret: string, issuer = 'S&P'): string {
   const label = encodeURIComponent(`${issuer}:${email}`);
   const iss = encodeURIComponent(issuer);
   return `otpauth://totp/${label}?secret=${secret}&issuer=${iss}&algorithm=SHA1&digits=6&period=30`;

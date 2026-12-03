@@ -13,12 +13,15 @@ import BuyerMarketplaceView from './views/buyer/BuyerMarketplaceView.vue';
 import BuyerOrdersView from './views/buyer/BuyerOrdersView.vue';
 import BuyerPositionsView from './views/buyer/BuyerPositionsView.vue';
 import BuyerClientsView from './views/buyer/BuyerClientsView.vue';
+import BuyerContractsView from './views/buyer/BuyerContractsView.vue';
 import DeskRfqView from './views/desk/DeskRfqView.vue';
 import DeskMarketplaceView from './views/desk/DeskMarketplaceView.vue';
 import DeskOrdersView from './views/desk/DeskOrdersView.vue';
 import DeskLifecycleView from './views/desk/DeskLifecycleView.vue';
 import DeskRevenueView from './views/desk/DeskRevenueView.vue';
 import DeskOrgsView from './views/desk/DeskOrgsView.vue';
+import DeskIssuersView from './views/desk/DeskIssuersView.vue';
+import DeskCustodiansView from './views/desk/DeskCustodiansView.vue';
 import IssuerRfqView from './views/issuer/IssuerRfqView.vue';
 import IssuerOrdersView from './views/issuer/IssuerOrdersView.vue';
 import IssuerLifecycleView from './views/issuer/IssuerLifecycleView.vue';
@@ -49,6 +52,7 @@ export const router = createRouter({
     {path: '/buyer/orders', component: BuyerOrdersView, meta: {side: 'buyer', permissions: ['order:read']}},
     {path: '/buyer/positions', component: BuyerPositionsView, meta: {side: 'buyer', permissions: ['lifecycle:read']}},
     {path: '/buyer/clients', component: BuyerClientsView, meta: {side: 'buyer', permissions: ['client:read']}},
+    {path: '/buyer/contracts', component: BuyerContractsView, meta: {side: 'buyer', permissions: ['contract:read', 'contract:manage']}},
 
     // 分销台工作台（含产品与参数引擎）
     {path: '/desk/rfq', component: DeskRfqView, meta: {side: 'desk', permissions: ['rfq:read', 'daily:read']}},
@@ -57,6 +61,8 @@ export const router = createRouter({
     {path: '/desk/lifecycle', component: DeskLifecycleView, meta: {side: 'desk', permissions: ['lifecycle:read']}},
     {path: '/desk/revenue', component: DeskRevenueView, meta: {side: 'desk', permissions: ['finance:read']}},
     {path: '/desk/orgs', component: DeskOrgsView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
+    {path: '/desk/issuers', component: DeskIssuersView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
+    {path: '/desk/custodians', component: DeskCustodiansView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
     {path: '/params', component: ParamList, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},
     {path: '/products', component: ProductList, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},
     {path: '/products/:id', component: ProductEditor, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},

@@ -15,10 +15,23 @@ interface SeedUserSpec {
   roleCode: RoleCode;
   dataScope: DataScope;
   coveredOrgIds?: string[];
+  linkedEndClientId?: string;
 }
 
+const LEGACY_REMOVED_SEED_USER_IDS = [
+  'usr-desk-sales',
+  'usr-desk-ops',
+  'usr-desk-finance',
+  'usr-desk-product',
+  'usr-buyer-cio',
+  'usr-buyer-comp',
+  'usr-iss-jpm-ops',
+  'usr-iss-jpm-calc',
+  'usr-iss-jpm-admin',
+];
+
 export const SEED_USERS: SeedUserSpec[] = [
-  // ======================== 分销台 ========================
+  // ======================== 分销台（2 个角色） ========================
   {
     id: 'usr-desk-admin',
     email: 'admin@easyconnect.io',
@@ -37,45 +50,26 @@ export const SEED_USERS: SeedUserSpec[] = [
     roleCode: 'desk_trader',
     dataScope: 'all',
   },
-  {
-    id: 'usr-desk-sales',
-    email: 'sales@easyconnect.io',
-    displayName: 'Chloe Sales (覆盖销售)',
-    orgId: 'org-desk',
-    side: 'desk',
-    roleCode: 'desk_sales',
-    dataScope: 'covered_orgs',
-    coveredOrgIds: ['org-eam-1'],
-  },
-  {
-    id: 'usr-desk-ops',
-    email: 'ops@easyconnect.io',
-    displayName: 'Kevin Ops (存续运营)',
-    orgId: 'org-desk',
-    side: 'desk',
-    roleCode: 'desk_ops',
-    dataScope: 'all',
-  },
-  {
-    id: 'usr-desk-finance',
-    email: 'finance@easyconnect.io',
-    displayName: 'Sophie Finance (收入财务)',
-    orgId: 'org-desk',
-    side: 'desk',
-    roleCode: 'desk_finance',
-    dataScope: 'all',
-  },
-  {
-    id: 'usr-desk-product',
-    email: 'product@easyconnect.io',
-    displayName: 'Derek Structuring (产品经理)',
-    orgId: 'org-desk',
-    side: 'desk',
-    roleCode: 'desk_product',
-    dataScope: 'all',
-  },
 
-  // ======================== 买方机构 ========================
+  // ======================== 买方机构（2 个角色：机构管理员 + 机构投顾） ========================
+  {
+    id: 'usr-buyer-admin',
+    email: 'admin@helvetia-eam.ch',
+    displayName: 'Claire Admin (机构管理员)',
+    orgId: 'org-eam-1',
+    side: 'buyer',
+    roleCode: 'buyer_admin',
+    dataScope: 'org',
+  },
+  {
+    id: 'usr-buyer-pb-admin',
+    email: 'admin@cathaypb.hk',
+    displayName: 'Kevin Admin (机构管理员)',
+    orgId: 'org-pb-2',
+    side: 'buyer',
+    roleCode: 'buyer_admin',
+    dataScope: 'org',
+  },
   {
     id: 'usr-buyer-alice',
     email: 'alice.pm@helvetia-eam.ch',
@@ -95,33 +89,6 @@ export const SEED_USERS: SeedUserSpec[] = [
     dataScope: 'self',
   },
   {
-    id: 'usr-buyer-cio',
-    email: 'cio@helvetia-eam.ch',
-    displayName: 'Victor CIO',
-    orgId: 'org-eam-1',
-    side: 'buyer',
-    roleCode: 'buyer_cio',
-    dataScope: 'org',
-  },
-  {
-    id: 'usr-buyer-comp',
-    email: 'compliance@helvetia-eam.ch',
-    displayName: 'Claire Compliance',
-    orgId: 'org-eam-1',
-    side: 'buyer',
-    roleCode: 'buyer_compliance',
-    dataScope: 'org',
-  },
-  {
-    id: 'usr-buyer-admin',
-    email: 'admin@helvetia-eam.ch',
-    displayName: 'Helvetia Admin',
-    orgId: 'org-eam-1',
-    side: 'buyer',
-    roleCode: 'buyer_admin',
-    dataScope: 'org',
-  },
-  {
     id: 'usr-buyer-marcus',
     email: 'marcus@cathaypb.hk',
     displayName: 'Marcus RM',
@@ -136,51 +103,34 @@ export const SEED_USERS: SeedUserSpec[] = [
     displayName: 'Elena CIO',
     orgId: 'org-fo-3',
     side: 'buyer',
-    roleCode: 'buyer_cio',
+    roleCode: 'buyer_advisor',
     dataScope: 'org',
   },
+  {
+    id: 'usr-buyer-end-client',
+    email: 'zhang@familytrust.hk',
+    displayName: 'Zhang Family Trust (自主下单)',
+    orgId: 'org-eam-1',
+    side: 'buyer',
+    roleCode: 'buyer_end_client',
+    dataScope: 'self',
+    linkedEndClientId: 'ec-1',
+  },
 
-  // ======================== 发行商 ========================
+  // ======================== 发行商（1 个角色：发行商） ========================
   {
     id: 'usr-iss-jpm-quoter',
     email: 'quoter@jpmorgan.com',
-    displayName: 'JPM Equity Quoter',
+    displayName: 'JPM 发行商',
     orgId: 'org-jpm',
     side: 'issuer',
     roleCode: 'issuer_quoter',
     dataScope: 'org',
   },
   {
-    id: 'usr-iss-jpm-ops',
-    email: 'ops@jpmorgan.com',
-    displayName: 'JPM Issuance Ops',
-    orgId: 'org-jpm',
-    side: 'issuer',
-    roleCode: 'issuer_ops',
-    dataScope: 'org',
-  },
-  {
-    id: 'usr-iss-jpm-calc',
-    email: 'calc@jpmorgan.com',
-    displayName: 'JPM Calc Agent',
-    orgId: 'org-jpm',
-    side: 'issuer',
-    roleCode: 'issuer_calc_agent',
-    dataScope: 'org',
-  },
-  {
-    id: 'usr-iss-jpm-admin',
-    email: 'admin@jpmorgan.com',
-    displayName: 'JPM Admin',
-    orgId: 'org-jpm',
-    side: 'issuer',
-    roleCode: 'issuer_admin',
-    dataScope: 'org',
-  },
-  {
     id: 'usr-iss-gs-quoter',
     email: 'quoter@gs.com',
-    displayName: 'GS Quoter',
+    displayName: 'GS 发行商',
     orgId: 'org-gs',
     side: 'issuer',
     roleCode: 'issuer_quoter',
@@ -201,7 +151,144 @@ export class SeedService implements OnModuleInit {
       await this.seedAll();
     } else if (userCount === 0) {
       await this.seedRolesAndUsersOnly();
+    } else {
+      await this.syncMinimalRoles();
     }
+  }
+
+  /** 将已有数据库中的系统角色平滑收敛，且保留管理员在页面自定义过的权限配置 */
+  async syncMinimalRoles() {
+    const activeCodes = SYSTEM_ROLES.map((r) => r.code);
+    const NEW_ORDER_PERMS = new Set([
+      'order:amend',
+      'order:last_look',
+      'order:confirm_ts',
+      'order:custodian',
+      'order:split',
+      'order:settle',
+      'order:unwind',
+    ]);
+    await this.prisma.$transaction(async (tx) => {
+      for (const r of SYSTEM_ROLES) {
+        const existingRole = await tx.role.findUnique({where: {code: r.code}});
+        if (!existingRole) {
+          await tx.role.create({
+            data: {
+              code: r.code,
+              side: r.side,
+              name: r.name,
+              description: r.description,
+              permissions: r.permissions as unknown as object,
+              canViewInternalPrice: r.canViewInternalPrice,
+              defaultDataScope: r.defaultDataScope,
+              isSystem: r.isSystem,
+            },
+          });
+        } else {
+          // 仅把新增的细粒度订单权限增量并入已有内置角色，保留管理员自定义的权限调整
+          const currentPerms = Array.isArray(existingRole.permissions)
+            ? (existingRole.permissions as string[])
+            : [];
+          const missingNew = r.permissions.filter((p) => NEW_ORDER_PERMS.has(p) && !currentPerms.includes(p));
+          if (missingNew.length > 0) {
+            await tx.role.update({
+              where: {code: r.code},
+              data: {permissions: [...currentPerms, ...missingNew] as unknown as object},
+            });
+          }
+        }
+      }
+
+      // 清理已下线的旧预置测试账号
+      await tx.user.deleteMany({where: {id: {in: LEGACY_REMOVED_SEED_USER_IDS}}});
+
+      // 仅迁移挂在「已废弃旧系统角色」上的用户（保留自定义岗位 isSystem=false）
+      const deprecatedSystemRoles = await tx.role.findMany({
+        where: {isSystem: true, code: {notIn: activeCodes}},
+        select: {code: true},
+      });
+      const deprecatedCodes = deprecatedSystemRoles.map((r) => r.code);
+      if (deprecatedCodes.length > 0) {
+        await tx.user.updateMany({
+          where: {side: 'buyer', roleCode: {in: deprecatedCodes}},
+          data: {roleCode: 'buyer_advisor'},
+        });
+        await tx.user.updateMany({
+          where: {side: 'issuer', roleCode: {in: deprecatedCodes}},
+          data: {roleCode: 'issuer_quoter'},
+        });
+        await tx.user.updateMany({
+          where: {side: 'desk', roleCode: {in: deprecatedCodes}},
+          data: {roleCode: 'desk_trader'},
+        });
+      }
+
+      // 补齐新增的预置机构管理员与终端客户自助账号（兼容已有数据库平滑升级，不改动用户自定义记录）
+      const defaultHash = hashPassword(DEFAULT_SEED_PASSWORD);
+      const createdAt = nowLabel();
+      for (const u of SEED_USERS.filter((item) => item.roleCode === 'buyer_admin' || item.roleCode === 'buyer_end_client')) {
+        await tx.user.upsert({
+          where: {id: u.id},
+          update:
+            u.roleCode === 'buyer_admin'
+              ? {roleCode: 'buyer_admin', dataScope: 'org'}
+              : {roleCode: 'buyer_end_client', dataScope: 'self', linkedEndClientId: u.linkedEndClientId ?? null},
+          create: {
+            id: u.id,
+            email: u.email,
+            passwordHash: defaultHash,
+            displayName: u.displayName,
+            orgId: u.orgId,
+            side: u.side,
+            roleCode: u.roleCode,
+            dataScope: u.dataScope,
+            coveredOrgIds: [] as unknown as object,
+            linkedEndClientId: u.linkedEndClientId ?? null,
+            status: 'active',
+            mustChangePassword: false,
+            totpEnabled: false,
+            failedLoginAttempts: 0,
+            createdAt,
+          },
+        });
+      }
+
+      // 若旧库尚无合约记录，自动补种默认机构合约
+      const contractCount = await tx.orgContract.count();
+      if (contractCount === 0) {
+        const saas = createSaasSeed();
+        for (const c of saas.contracts) {
+          await tx.orgContract.create({
+            data: {
+              id: c.id,
+              code: c.code,
+              orgId: c.orgId,
+              orgName: c.orgName,
+              name: c.name,
+              mode: c.mode,
+              issuerOrgId: c.issuerOrgId,
+              issuerOrgIds: c.issuerOrgIds as unknown as object,
+              productCodes: c.productCodes as unknown as object,
+              custodianOrgIds: c.custodianOrgIds as unknown as object,
+              defaultUfBps: c.defaultUfBps,
+              allowQuote: c.allowQuote,
+              allowOrder: c.allowOrder,
+              channelAccount: c.channelAccount ?? null,
+              lastLookEnabled: c.lastLookEnabled,
+              effectiveDate: c.effectiveDate,
+              status: c.status,
+              updatedBy: c.updatedBy ?? null,
+              updatedAt: c.updatedAt,
+            },
+          });
+        }
+      }
+
+      // 移除不在当前系统角色清单中的旧系统角色
+      await tx.role.deleteMany({
+        where: {isSystem: true, code: {notIn: activeCodes}},
+      });
+    });
   }
 
   async resetDatabase() {
@@ -219,6 +306,7 @@ export class SeedService implements OnModuleInit {
       this.prisma.issuerQuote.deleteMany(),
       this.prisma.rfqRequest.deleteMany(),
       this.prisma.endClient.deleteMany(),
+      this.prisma.orgContract.deleteMany(),
       this.prisma.organization.deleteMany(),
       this.prisma.productDef.deleteMany(),
       this.prisma.paramAtom.deleteMany(),
@@ -318,6 +406,7 @@ export class SeedService implements OnModuleInit {
           roleCode: u.roleCode,
           dataScope: u.dataScope,
           coveredOrgIds: (u.coveredOrgIds ?? []) as unknown as object,
+          linkedEndClientId: u.linkedEndClientId ?? null,
           status: 'active',
           mustChangePassword: false,
           totpEnabled: false,
@@ -355,14 +444,51 @@ export class SeedService implements OnModuleInit {
           data: {
             id: org.id,
             name: org.name,
+            shortCode: org.shortCode ?? null,
             roleType: org.roleType,
             buyerType: org.buyerType ?? null,
+            dailyRfqLimit: org.dailyRfqLimit ?? null,
+            approvalThresholdUsd: org.approvalThresholdUsd ?? null,
             creditLimitUsd: org.creditLimitUsd ?? null,
             usedCreditUsd: org.usedCreditUsd ?? null,
+            creditRating: org.creditRating ?? null,
+            quoteChannel: org.quoteChannel ?? null,
+            supportedProducts: (org.supportedProducts ?? null) as unknown as object,
+            swiftBic: org.swiftBic ?? null,
+            clearingSystem: org.clearingSystem ?? null,
+            settlementEmail: org.settlementEmail ?? null,
+            jurisdiction: org.jurisdiction ?? null,
+            supportedCurrencies: (org.supportedCurrencies ?? null) as unknown as object,
             allowedProducts: (org.allowedProducts ?? null) as unknown as object,
             allowedIssuers: (org.allowedIssuers ?? null) as unknown as object,
             contactEmail: org.contactEmail,
             status: org.status,
+          },
+        });
+      }
+
+      for (const c of saas.contracts) {
+        await tx.orgContract.create({
+          data: {
+            id: c.id,
+            code: c.code,
+            orgId: c.orgId,
+            orgName: c.orgName,
+            name: c.name,
+            mode: c.mode,
+            issuerOrgId: c.issuerOrgId,
+            issuerOrgIds: c.issuerOrgIds as unknown as object,
+            productCodes: c.productCodes as unknown as object,
+            custodianOrgIds: c.custodianOrgIds as unknown as object,
+            defaultUfBps: c.defaultUfBps,
+            allowQuote: c.allowQuote,
+            allowOrder: c.allowOrder,
+            channelAccount: c.channelAccount ?? null,
+            lastLookEnabled: c.lastLookEnabled,
+            effectiveDate: c.effectiveDate,
+            status: c.status,
+            updatedBy: c.updatedBy ?? null,
+            updatedAt: c.updatedAt,
           },
         });
       }
@@ -405,6 +531,10 @@ export class SeedService implements OnModuleInit {
             solveKey: rfq.solveKey,
             solveTitle: rfq.solveTitle,
             solveSuffix: rfq.solveSuffix,
+            contractIds: (rfq.contractIds ?? (rfq.contractId ? [rfq.contractId] : null)) as unknown as object,
+            contractId: rfq.contractId ?? null,
+            contractName: rfq.contractName ?? null,
+            contractMode: rfq.contractMode ?? null,
             notional: rfq.notional,
             currency: rfq.currency,
             terms: rfq.terms as unknown as object,
@@ -417,6 +547,10 @@ export class SeedService implements OnModuleInit {
                 id: iq.id,
                 issuerOrgId: iq.issuerOrgId,
                 issuerName: iq.issuerName,
+                contractId: iq.contractId ?? null,
+                contractName: iq.contractName ?? null,
+                contractMode: iq.contractMode ?? null,
+                contractUfBps: iq.contractUfBps ?? null,
                 status: iq.status,
                 nakedValue: iq.nakedValue ?? null,
                 uf: iq.uf ?? null,

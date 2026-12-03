@@ -3,83 +3,138 @@
     <div class="page-head">
       <div>
         <h1>分销台存续观察与事件引擎</h1>
-        <p>跟踪全平台存续票据与 OTC 的观察日，输入最差标的收盘水平（%），实时推演敲入、敲出、Memory 补息与接股。</p>
+        <p>后台按期次观察日历自动跳过法定节假日与周末，结合股票实时/历史行情自动判定敲入、敲出、派息、Memory 补息、AQ/DQ 累股与到期交割。</p>
+      </div>
+      <div class="actions">
+        <button
+          v-if="auth.can('lifecycle:observe')"
+          class="solid"
+          type="button"
+          :disabled="batchRunning"
+          data-testid="btn-run-lifecycle-batch"
+          @click="runBatch"
+        >
+          <ActionIcon name="refresh" :size="13" />
+          <span>{{ batchRunning ? '全量行情跑批中…' : '一键行情巡检跑批' }}</span>
+        </button>
       </div>
     </div>
 
-    <div class="list-stack">
-      <div v-for="pos in saas.positions" :key="pos.id" class="card-panel">
-        <div class="row-top">
-          <div>
-            <span class="mono">{{ pos.isin }}</span> · <strong>{{ pos.productName }} · {{ pos.underlying }}</strong>
-            <div class="hint">
-              买方 {{ pos.buyerOrgName }} · 客户 {{ pos.endClientName }} · 计算代理人 {{ pos.calcAgentName }}
-            </div>
-          </div>
-          <span class="badge" :class="pos.status === 'active' ? 'teal' : pos.status === 'knocked_out' ? 'amber' : 'danger'">
-            {{ pos.status }}（第 {{ pos.currentPeriod }}/{{ pos.totalPeriods }} 期）
-          </span>
-        </div>
+    <MetricStrip
+      :items="deskPosMetrics"
+      :active-key="posFilter"
+      @select="posFilter = $event"
+    />
 
-        <div class="price-box">
-          <div class="metric">
-            <small>执行价 / 敲出线 / 敲入线</small>
-            <strong>{{ pos.strikePct }}% / {{ pos.koPct ?? '-' }}% / {{ pos.kiPct ? `${pos.kiPct}%` : '无' }}</strong>
-          </div>
-          <div class="metric">
-            <small>敲入状态</small>
-            <strong :class="pos.kiTriggered ? 'danger' : ''">{{ pos.kiTriggered ? '已敲入' : '未敲入' }}</strong>
-          </div>
-          <div class="metric">
-            <small>累计票息 / 累股</small>
-            <strong class="teal">
-              {{ pos.productCode === 'AQ' || pos.productCode === 'DQ' ? `${pos.accumulatedShares} 股` : `${pos.paidCouponAmount.toLocaleString()} ${pos.currency}` }}
-            </strong>
-          </div>
-          <div class="metric">
-            <small>模拟下一期观察（输入最差收盘%）</small>
-            <div class="actions" v-if="pos.status === 'active'">
-              <el-input v-model.number="obsInputs[pos.id]" type="number" size="small" style="width: 96px" />
-              <button class="teal-btn" type="button" @click="runObs(pos.id)">记录观察</button>
-            </div>
-            <strong v-else class="hint">存续已结束</strong>
-          </div>
-        </div>
+    <PositionListPanel
+      role="desk"
+      :positions="displayedPositions"
+      :loading="saas.backend.loading"
+      :can-observe="auth.can('lifecycle:observe')"
+      :eval-loading="evalLoading"
+      @open-detail="detailPosId = $event"
+      @eval-market="runMarketEval"
+      @record-obs="runObs"
+    />
 
-        <div class="timeline">
-          <div v-for="ev in pos.events" :key="ev.id" class="timeline-item">
-            <div class="row-top" style="margin-bottom: 2px">
-              <strong>{{ ev.date }} · 观察 {{ ev.observedPrice }}%</strong>
-              <span class="badge">{{ ev.type }}</span>
-            </div>
-            <div class="hint" style="color: var(--ink)">{{ ev.summary }}</div>
-          </div>
-        </div>
-      </div>
-    </div>
+    <PositionDetailDrawer
+      :position="detailPos"
+      :can-evaluate="auth.can('lifecycle:observe')"
+      @close="detailPosId = ''"
+    />
   </div>
 </template>
 
 <script setup lang="ts">
-import {reactive, watchEffect} from 'vue';
+import {computed, reactive, ref} from 'vue';
 import {ElMessage} from 'element-plus';
+import ActionIcon from '@/components/ActionIcon.vue';
+import PositionDetailDrawer from '@/components/PositionDetailDrawer.vue';
+import PositionListPanel from '@/components/PositionListPanel.vue';
+import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
+import {useAuthStore} from '@/stores/auth';
 import {useSaasStore} from '@/stores/saas';
 
+const auth = useAuthStore();
 const saas = useSaasStore();
-const obsInputs = reactive<Record<string, number>>({});
 
-watchEffect(() => {
-  for (const p of saas.positions) {
-    if (obsInputs[p.id] == null) obsInputs[p.id] = 98.5;
-  }
-});
+const evalLoading = reactive<Record<string, boolean>>({});
+const batchRunning = ref(false);
+const detailPosId = ref('');
+const posFilter = ref('all');
 
-async function runObs(id: string) {
+const detailPos = computed(() => saas.positions.find((p) => p.id === detailPosId.value) ?? null);
+
+const deskPosMetrics = computed<MetricStripItem[]>(() => [
+  {key: 'all', label: '全平台持仓', value: saas.positions.length, tone: 'neutral'},
+  {
+    key: 'active',
+    label: '存续中',
+    value: saas.positions.filter((p) => p.status === 'active').length,
+    tone: 'teal',
+    hint: '点击筛选存续观察中的持仓',
+  },
+  {
+    key: 'knocked_out',
+    label: '已提前敲出',
+    value: saas.positions.filter((p) => p.status === 'knocked_out').length,
+    tone: 'indigo',
+    hint: '自动结清本金与当期票息',
+  },
+  {
+    key: 'ki',
+    label: '已触发敲入',
+    value: saas.positions.filter((p) => p.kiTriggered).length,
+    tone: 'danger',
+    hint: '点击筛选已触发敲入、需关注到期接股风险的持仓',
+  },
+]);
+
+const displayedPositions = computed(() =>
+  saas.positions.filter((p) => {
+    if (posFilter.value === 'active') return p.status === 'active';
+    if (posFilter.value === 'knocked_out') return p.status === 'knocked_out';
+    if (posFilter.value === 'ki') return Boolean(p.kiTriggered);
+    return true;
+  }),
+);
+
+async function runObs(payload: {posId: string; level: number; date: string}) {
   try {
-    await saas.recordObservation(id, obsInputs[id] ?? 95, '2026-12-01');
-    ElMessage.success('已记录观察日事件并更新存续状态');
+    await saas.recordObservation(payload.posId, payload.level, payload.date);
+    ElMessage.success('已记录观察日事件并自动推算下一交易日');
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '推演失败');
+  }
+}
+
+async function runMarketEval(id: string) {
+  evalLoading[id] = true;
+  try {
+    const res = await saas.evaluatePositionWithMarket(id, {forceNextPeriod: true});
+    ElMessage.success(`已按股票行情自动评估并生成 ${res.generatedEventsCount} 条存续事件`);
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '行情评估失败');
+  } finally {
+    evalLoading[id] = false;
+  }
+}
+
+async function runBatch() {
+  batchRunning.value = true;
+  try {
+    const res = await saas.runLifecycleBatch();
+    if (res.generatedEventsCount > 0) {
+      ElMessage.success(
+        `全量巡检完成：扫描 ${res.scannedActiveCount} 笔存续持仓，为 ${res.evaluatedPositions} 笔到期持仓生成 ${res.generatedEventsCount} 条事件`,
+      );
+    } else {
+      ElMessage.info(`全量巡检完成（基准日 ${res.asOfDate}）：共扫描 ${res.scannedActiveCount} 笔存续持仓，当前暂无新增到期观察日`);
+    }
+  } catch (err) {
+    ElMessage.error(err instanceof Error ? err.message : '批量跑批失败');
+  } finally {
+    batchRunning.value = false;
   }
 }
 </script>

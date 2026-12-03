@@ -7,28 +7,7 @@
       </div>
     </div>
 
-    <div class="kpi-grid">
-      <div class="kpi-card">
-        <small>已成交名义规模</small>
-        <strong>{{ totals.notional.toLocaleString() }} USD</strong>
-        <span>含 confirmed & settled 订单</span>
-      </div>
-      <div class="kpi-card">
-        <small>分销 UF 总收入</small>
-        <strong>{{ totals.uf.toLocaleString() }} USD</strong>
-        <span>内部账本核算</span>
-      </div>
-      <div class="kpi-card">
-        <small>应付 IB 介绍费</small>
-        <strong>{{ totals.ib.toLocaleString() }} USD</strong>
-        <span>按客户挂靠 IB bp 计提</span>
-      </div>
-      <div class="kpi-card">
-        <small>分销台净收入</small>
-        <strong>{{ totals.net.toLocaleString() }} USD</strong>
-        <span>UF 减除 IB 返佣</span>
-      </div>
-    </div>
+    <MetricStrip :items="revenueMetrics" />
 
     <div class="table-wrap">
       <table class="data-table">
@@ -55,6 +34,9 @@
             <td class="mono">{{ row.rev.ibRebateAmount.toLocaleString() }} ({{ row.order.ibRebateBps }}bp)</td>
             <td class="mono teal"><strong>{{ row.rev.netDeskRevenue.toLocaleString() }}</strong></td>
           </tr>
+          <tr v-if="!rows.length">
+            <td colspan="8" class="empty">暂无已成交订单收入记录</td>
+          </tr>
         </tbody>
       </table>
     </div>
@@ -64,6 +46,7 @@
 <script setup lang="ts">
 import {computed} from 'vue';
 import {calcOrderRevenue} from '@ec-desk/shared';
+import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
 import {useSaasStore} from '@/stores/saas';
 
 const saas = useSaasStore();
@@ -86,4 +69,11 @@ const totals = computed(() =>
     {notional: 0, uf: 0, ib: 0, net: 0},
   ),
 );
+
+const revenueMetrics = computed<MetricStripItem[]>(() => [
+  {key: 'notional', label: '已成交名义规模', value: `${totals.value.notional.toLocaleString()} USD`, tone: 'neutral', clickable: false},
+  {key: 'uf', label: '分销 UF 总收入', value: `${totals.value.uf.toLocaleString()} USD`, tone: 'indigo', clickable: false},
+  {key: 'ib', label: '应付 IB 返佣', value: `${totals.value.ib.toLocaleString()} USD`, tone: 'amber', clickable: false},
+  {key: 'net', label: '分销台净收入', value: `${totals.value.net.toLocaleString()} USD`, tone: 'teal', clickable: false},
+]);
 </script>

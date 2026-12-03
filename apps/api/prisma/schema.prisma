@@ -8,16 +8,50 @@ datasource db {
 }
 
 model Organization {
-  id              String   @id
+  id                   String   @id
+  name                 String
+  shortCode            String?
+  roleType             String
+  buyerType            String?
+  dailyRfqLimit        Int?
+  approvalThresholdUsd Float?
+  creditLimitUsd       Float?
+  usedCreditUsd        Float?
+  creditRating         String?
+  quoteChannel         String?
+  supportedProducts    Json?
+  swiftBic             String?
+  clearingSystem       String?
+  settlementEmail      String?
+  jurisdiction         String?
+  supportedCurrencies  Json?
+  allowedProducts      Json?
+  allowedIssuers       Json?
+  contactEmail         String
+  status               String
+}
+
+model OrgContract {
+  id              String  @id
+  code            String  @unique
+  orgId           String
+  orgName         String
   name            String
-  roleType        String
-  buyerType       String?
-  creditLimitUsd  Float?
-  usedCreditUsd   Float?
-  allowedProducts Json?
-  allowedIssuers  Json?
-  contactEmail    String
-  status          String
+  mode            String
+  issuerOrgId     String?
+  issuerOrgIds    Json
+  productCodes    Json
+  custodianOrgIds Json
+  defaultUfBps    Int     @default(0)
+  allowQuote      Boolean @default(true)
+  allowOrder      Boolean @default(true)
+  channelAccount  String?
+  lastLookEnabled Boolean @default(true)
+  effectiveDate   String
+  status          String  @default("active")
+  updatedBy       String?
+  updatedAt       String
+  seq             Int     @default(autoincrement())
 }
 
 model EndClient {
@@ -58,6 +92,7 @@ model User {
   role                Role             @relation(fields: [roleCode], references: [code])
   dataScope           String           @default("org")
   coveredOrgIds       Json?
+  linkedEndClientId   String?
   status              String           @default("active")
   mustChangePassword  Boolean          @default(false)
   totpEnabled         Boolean          @default(false)
@@ -113,6 +148,7 @@ model RfqRequest {
   buyerOrgId        String
   buyerOrgName      String
   advisorName       String
+  createdByUserId   String?
   endClientId       String
   endClientName     String
   discloseEndClient Boolean
@@ -122,6 +158,10 @@ model RfqRequest {
   solveKey          String
   solveTitle        String
   solveSuffix       String
+  contractIds       Json?
+  contractId        String?
+  contractName      String?
+  contractMode      String?
   notional          Float
   currency          String
   terms             Json
@@ -131,22 +171,30 @@ model RfqRequest {
   createdAt         String
   seq               Int           @default(autoincrement())
   issuerQuotes      IssuerQuote[]
+
+  @@index([buyerOrgId, status, seq])
+  @@index([productCode, seq])
+  @@index([createdAt])
 }
 
 model IssuerQuote {
-  id           String     @id
-  rfqId        String
-  rfq          RfqRequest @relation(fields: [rfqId], references: [id], onDelete: Cascade)
-  issuerOrgId  String
-  issuerName   String
-  status       String
-  nakedValue   Float?
-  uf           Float?
-  grossMargin  Float?
-  clientPrice  Float?
-  rejectReason String?
-  validUntil   String?
-  updatedAt    String
+  id            String     @id
+  rfqId         String
+  rfq           RfqRequest @relation(fields: [rfqId], references: [id], onDelete: Cascade)
+  issuerOrgId   String
+  issuerName    String
+  contractId    String?
+  contractName  String?
+  contractMode  String?
+  contractUfBps Int?
+  status        String
+  nakedValue    Float?
+  uf            Float?
+  grossMargin   Float?
+  clientPrice   Float?
+  rejectReason  String?
+  validUntil    String?
+  updatedAt     String
 }
 
 model DailyQuote {
@@ -213,39 +261,77 @@ model JoinOrder {
 }
 
 model TradeOrder {
-  id                  String  @id
-  code                String  @unique
-  source              String
-  rfqId               String?
-  listingId           String?
-  buyerOrgId          String
-  buyerOrgName        String
-  endClientId         String
-  endClientName       String
-  custodianOrgId      String
-  custodianName       String
-  issuerOrgId         String
-  issuerName          String
-  productCode         String
-  productName         String
-  currency            String
-  notional            Float
-  solveKey            String
-  clientPrice         Float
-  previousClientPrice Float?
-  nakedPrice          Float
-  uf                  Float
-  grossMargin         Float
-  ibOrgId             String?
-  ibRebateBps         Int
-  terms               Json
-  isin                String?
-  valoren             String?
-  approvalRequired    Boolean
-  riskBlockedReason   String?
-  status              String
-  createdAt           String
-  seq                 Int     @default(autoincrement())
+  id                    String  @id
+  code                  String  @unique
+  source                String
+  direction             String  @default("buy")
+  placedByMode          String  @default("agency")
+  rfqId                 String?
+  listingId             String?
+  parentOrderId         String?
+  unwindPositionId      String?
+  buyerOrgId            String
+  buyerOrgName          String
+  createdByUserId       String?
+  endClientId           String
+  endClientName         String
+  contractId            String?
+  contractName          String?
+  contractMode          String?
+  custodianOrgId        String
+  custodianName         String
+  custodianStatus       String  @default("not_sent")
+  custodianSentAt       String?
+  custodianConfirmedAt  String?
+  suitabilityStatus     String  @default("passed")
+  suitabilityNote       String?
+  issuerOrgId           String
+  issuerName            String
+  productCode           String
+  productName           String
+  currency              String
+  notional              Float
+  orderType             String?
+  limitUnderlying       String?
+  limitPrice            Float?
+  limitCurrency         String?
+  settlementType        String?
+  quantityMode          String?
+  sharesPerDay          Int?
+  totalShares           Int?
+  indicativeNotional    Float?
+  maxNotional           Float?
+  denomination          Float?
+  solveKey              String
+  clientPrice           Float
+  previousClientPrice   Float?
+  nakedPrice            Float
+  uf                    Float
+  grossMargin           Float
+  ibOrgId               String?
+  ibRebateBps           Int
+  terms                 Json
+  isin                  String?
+  valoren               String?
+  fixingPrices          Json?
+  tradeDate             String?
+  issueDate             String?
+  finalValuationDate    String?
+  maturityDate          String?
+  officialSchedule      Json?
+  documents             Json?
+  modifications         Json?
+  bestExecutionSnapshot Json?
+  isSplitParent         Boolean @default(false)
+  approvalRequired      Boolean
+  riskBlockedReason     String?
+  status                String
+  createdAt             String
+  seq                   Int     @default(autoincrement())
+
+  @@index([buyerOrgId, status, seq])
+  @@index([issuerOrgId, status, seq])
+  @@index([createdAt])
 }
 
 model LifecyclePosition {
@@ -280,6 +366,7 @@ model LifecyclePosition {
   status              String
   buyerOrgId          String
   buyerOrgName        String
+  createdByUserId     String?
   endClientId         String
   endClientName       String
   custodianName       String
@@ -317,4 +404,21 @@ model AuditLog {
   detail      String
   ip          String?
   createdAt   String
+}
+
+model ExportTemplate {
+  id          String  @id
+  module      String
+  name        String
+  scope       String  @default("personal")
+  orgId       String
+  ownerUserId String
+  ownerName   String?
+  columns     Json
+  isDefault   Boolean @default(false)
+  createdAt   String
+  updatedAt   String
+
+  @@index([orgId, module])
+  @@index([ownerUserId, module])
 }

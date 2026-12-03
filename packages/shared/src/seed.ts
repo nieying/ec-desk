@@ -188,20 +188,20 @@ export function createSeed(): Catalog {
       ['underlying', 'direction', 'tenor', 'upperBarrier', 'lowerBarrier', 'cashRebate', 'minimumReturn', 'floorCoupon', 'strike', 'notePrice'],
       ['couponKoType', 'principalProtection', 'participationRate', 'format', 'currency', 'uf', 'effectiveDateOffset'],
     )),
-    product('AQ', 'AQ', 'OTC', ['underlying', 'tenor', 'normalLeveraged', 'guaranteedPeriods', 'strike', 'ko', 'userUf', 'uf', 'settlementFrequency', 'koSettlementCycle', 'guaranteedDays', 'totalDays', 'sharesPerDay'], quoteOf(
+    product('AQ', 'AQ', 'OTC', ['currency', 'underlying', 'tenor', 'normalLeveraged', 'guaranteedPeriods', 'strike', 'ko', 'settlementType', 'userUf', 'uf', 'settlementFrequency', 'koSettlementCycle', 'guaranteedDays', 'totalDays', 'sharesPerDay'], quoteOf(
       ['strike', 'uf'],
-      ['underlying', 'tenor', 'ko', 'strike', 'totalDays'],
-      ['normalLeveraged', 'settlementFrequency', 'guaranteedPeriods', 'uf', 'userUf'],
+      ['underlying', 'tenor', 'ko', 'strike', 'settlementType', 'totalDays'],
+      ['currency', 'normalLeveraged', 'settlementFrequency', 'guaranteedPeriods', 'uf', 'userUf'],
     )),
-    product('DQ', 'DQ', 'OTC', ['underlying', 'tenor', 'normalLeveraged', 'guaranteedPeriods', 'strike', 'ko', 'userUf', 'uf', 'settlementFrequency', 'koSettlementCycle', 'guaranteedDays', 'totalDays', 'sharesPerDay'], quoteOf(
+    product('DQ', 'DQ', 'OTC', ['currency', 'underlying', 'tenor', 'normalLeveraged', 'guaranteedPeriods', 'strike', 'ko', 'settlementType', 'userUf', 'uf', 'settlementFrequency', 'koSettlementCycle', 'guaranteedDays', 'totalDays', 'sharesPerDay'], quoteOf(
       ['strike', 'uf'],
-      ['underlying', 'tenor', 'ko', 'strike', 'totalDays'],
-      ['normalLeveraged', 'settlementFrequency', 'guaranteedPeriods', 'uf', 'userUf'],
+      ['underlying', 'tenor', 'ko', 'strike', 'settlementType', 'totalDays'],
+      ['currency', 'normalLeveraged', 'settlementFrequency', 'guaranteedPeriods', 'uf', 'userUf'],
     )),
     product('VAN', 'VAN', 'OTC', ['currency', 'underlying', 'tenor', 'strike', 'optionType', 'bidPrice', 'offerPrice', 'finalValuationDate', 'exercise', 'settlementType', 'userPremium', 'uf'], quoteOf(
       ['strike', 'bidPrice', 'offerPrice'],
-      ['underlying', 'strike', 'optionType', 'bidPrice', 'offerPrice', 'finalValuationDate', 'exercise', 'userPremium'],
-      ['currency', 'tenor', 'settlementType', 'uf'],
+      ['underlying', 'strike', 'optionType', 'settlementType', 'bidPrice', 'offerPrice', 'exercise'],
+      ['currency', 'tenor', 'finalValuationDate', 'userPremium', 'uf'],
     )),
     product('PP', 'Performance Participation', 'Other', [...noteBase, 'direction', 'capCoupon', 'principalProtection', 'participationRate', 'format'], quoteOf(
       ['participationRate', 'capCoupon', 'notePrice'],

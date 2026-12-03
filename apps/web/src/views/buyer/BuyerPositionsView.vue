@@ -3,7 +3,7 @@
     <div class="page-head">
       <div>
         <h1>客户持仓与存续跟踪</h1>
-        <p>按终端客户查看已起息票据与 OTC 头寸，官方事件与观察价格由计算代理人确认。</p>
+        <p>按终端客户查看已起息票据与 OTC 头寸，可查看完整产品条款、标的实时行情、跳过节假日的观察日历与存续事件账本。</p>
       </div>
       <div class="actions">
         <el-select v-model="filterClientId" clearable placeholder="按终端客户筛选" style="width: 220px">
@@ -12,85 +12,76 @@
       </div>
     </div>
 
-    <div class="list-stack">
-      <div v-for="pos in filteredPositions" :key="pos.id" class="card-panel">
-        <div class="row-top">
-          <div>
-            <span class="mono">{{ pos.isin }}</span> · <strong>{{ pos.productName }} · {{ pos.underlying }}</strong>
-            <div class="hint">
-              终端客户：{{ pos.endClientName }} · 托管行：{{ pos.custodianName }} · 计算代理人：{{ pos.calcAgentName }}
-            </div>
-          </div>
-          <span class="badge" :class="posClass(pos.status)">{{ posText(pos.status) }}</span>
-        </div>
+    <MetricStrip
+      :items="buyerPosMetrics"
+      :active-key="posStatusFilter"
+      @select="posStatusFilter = $event"
+    />
 
-        <div class="price-box">
-          <div class="metric">
-            <small>名义本金</small>
-            <strong>{{ pos.notional.toLocaleString() }} {{ pos.currency }}</strong>
-          </div>
-          <div class="metric">
-            <small>关键线（执行/敲出/敲入）</small>
-            <strong>{{ pos.strikePct }}% / {{ pos.koPct ?? '-' }}% / {{ pos.kiPct ?? '无' }}{{ pos.kiPct ? '%' : '' }}</strong>
-          </div>
-          <div class="metric">
-            <small>已付票息 / 累股</small>
-            <strong class="teal">
-              {{ pos.productCode === 'AQ' || pos.productCode === 'DQ' ? `${pos.accumulatedShares.toLocaleString()} 股` : `${pos.paidCouponAmount.toLocaleString()} ${pos.currency}` }}
-            </strong>
-          </div>
-          <div class="metric">
-            <small>敲入状态 / 待补期数</small>
-            <strong :class="pos.kiTriggered ? 'danger' : ''">{{ pos.kiTriggered ? '已敲入' : '未敲入' }} · 待补 {{ pos.missedPeriods }} 期</strong>
-          </div>
-        </div>
+    <PositionListPanel
+      role="buyer"
+      :positions="displayedPositions"
+      :loading="saas.backend.loading"
+      @open-detail="detailPosId = $event"
+    />
 
-        <div class="timeline">
-          <div
-            v-for="ev in pos.events"
-            :key="ev.id"
-            class="timeline-item"
-            :class="{ki: ev.type === 'ki' || ev.type === 'mature_shares', ko: ev.type === 'ko'}"
-          >
-            <div class="row-top" style="margin-bottom: 2px">
-              <strong>{{ ev.date }} · 观察水平 {{ ev.observedPrice }}%</strong>
-              <span class="badge teal">计算代理人已确认</span>
-            </div>
-            <div class="hint" style="color: var(--ink)">{{ ev.summary }}</div>
-          </div>
-        </div>
-      </div>
-
-      <div v-if="!filteredPositions.length" class="empty">当前买方机构暂无存续持仓</div>
-    </div>
+    <PositionDetailDrawer :position="detailPos" :can-evaluate="false" @close="detailPosId = ''" />
   </div>
 </template>
 
 <script setup lang="ts">
 import {computed, ref} from 'vue';
+import PositionDetailDrawer from '@/components/PositionDetailDrawer.vue';
+import PositionListPanel from '@/components/PositionListPanel.vue';
+import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
 import {useSaasStore} from '@/stores/saas';
-import type {LifecyclePosition} from '@ec-desk/shared';
 
 const saas = useSaasStore();
 const filterClientId = ref('');
+const posStatusFilter = ref('all');
+const detailPosId = ref('');
 
 const filteredPositions = computed(() =>
   saas.visiblePositions.filter((p) => !filterClientId.value || p.endClientId === filterClientId.value),
 );
 
-function posText(s: LifecyclePosition['status']) {
-  return {
-    active: '存续中',
-    knocked_out: '已提前敲出',
-    matured_par: '到期还本',
-    matured_shares: '到期接股票/杠杆结算',
-  }[s];
-}
+const displayedPositions = computed(() =>
+  filteredPositions.value.filter((p) => {
+    if (posStatusFilter.value === 'active') return p.status === 'active';
+    if (posStatusFilter.value === 'closed') return p.status !== 'active';
+    return true;
+  }),
+);
 
-function posClass(s: LifecyclePosition['status']) {
-  if (s === 'active') return 'teal';
-  if (s === 'knocked_out') return 'amber';
-  if (s === 'matured_shares') return 'danger';
-  return 'ink';
-}
+const totalNotional = computed(() =>
+  filteredPositions.value.reduce((sum, p) => sum + p.notional, 0),
+);
+
+const buyerPosMetrics = computed<MetricStripItem[]>(() => [
+  {key: 'all', label: '全部持仓', value: filteredPositions.value.length, tone: 'neutral'},
+  {
+    key: 'active',
+    label: '存续中',
+    value: filteredPositions.value.filter((p) => p.status === 'active').length,
+    tone: 'teal',
+    hint: '点击筛选存续观察中的持仓',
+  },
+  {
+    key: 'closed',
+    label: '已敲出 / 到期',
+    value: filteredPositions.value.filter((p) => p.status !== 'active').length,
+    tone: 'indigo',
+    hint: '点击筛选已提前敲出或到期结算的持仓',
+  },
+  {
+    key: 'notional',
+    label: '存续名义规模',
+    value: totalNotional.value.toLocaleString(),
+    tone: 'amber',
+    hint: '折算存续名义本金合计',
+    clickable: false,
+  },
+]);
+
+const detailPos = computed(() => saas.visiblePositions.find((p) => p.id === detailPosId.value) ?? null);
 </script>

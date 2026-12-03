@@ -43,39 +43,66 @@ tr:last-child td { border-bottom: 0; }
       <h1>订单</h1>
       <p>订单是买方接受某一家对客价之后的承诺。询价到释放报价为止，见 <a href="../quotation/01-background.html">询价</a>。起息之后的观察、票息、敲出和到期，见 <a href="02-lifecycle.html">存续</a>。谁能下单、谁能审批，见 <a href="../01-user-roles.html">用户角色</a>。</p>
 
-      <h2>从接受报价到起息</h2>
+      <h2>从接受报价到起息（全链路状态流转）</h2>
       <pre class="mermaid">flowchart TD
-  pick[买方选中一家已释放的对客价] --> size[写下名义金额和终端客户]
-  size --> approve{这笔要不要内部审批}
-  approve -->|要| gate{审批人是否通过}
-  gate -->|否决| stop1[没有订单]
-  gate -->|通过| look[发行商按当下市场做最后确认]
-  approve -->|不要| look
-  look --> result{确认结果}
-  result -->|拒绝| stop2[没有持仓]
-  result -->|价格变了| reprice[重报一档对客价，买方重新决定]
-  reprice --> pick
-  result -->|确认成交| lock[发行商、条款、对客价、名义金额锁定]
-  lock --> settle[运营发出成交确认和托管指令]
-  settle --> live[到起息日，持仓交给存续]</pre>
-      <p>一笔询价通常落成一家发行商的一张订单。买方看见的是已经加上 UF 的对客价。发行商最后确认时，市场若已经走开，可以重报，也可以拒绝。重报等于一档新的对客价，买方要重新接受。审批人可以否决这笔订单，不改价格。</p>
-      <p>成交当时锁定的是商业条款。观察日的敲出、敲入和票息还不存在，那些等计算代理人在存续里逐次确认。运营在成交后核对名义金额、交割日、托管账户，把资金或日后可能交来的股票落到终端客户名下。</p>
+  pick[买方/终端客户选中已释放对客价] --> pre[适当性校验 + Best Execution 快照 + Indicative TS]
+  pre --> approve{是否触发内部审批}
+  approve -->|是| gate{审批人是否通过}
+  gate -->|否决| stop1[内部否决 rejected_internal]
+  gate -->|通过| exec[委托执行 / 发行商 Last Look]
+  approve -->|否| exec
+  exec -->|买方盘中撤单| cancel[已撤单 cancelled]
+  exec -->|拒单/未触价| stop2[发行商拒单 declined_issuer]
+  exec -->|重报新价| reprice[重报待确认 repriced]
+  reprice -->|接受| execok
+  reprice -->|放弃| stop2
+  exec -->|确认成交| execok[已成交待定盘与TS confirmed]
+  execok --> fixing[发行商录入期初定盘价 Fixing + 关键日期]
+  fixing --> ts[上传 Final TS + 分配 ISIN/Valoren + 核对官方观察日历]
+  ts --> tsok[Final TS 已确认 ts_confirmed]
+  tsok --> cust[托管指令发送与确认 + 可选母单拆分子单]
+  cust --> live[到起息日，持仓交存续 settled]</pre>
+      <p>一笔询价通常落成一家发行商的一张订单。买方看见的是已经加上 UF 的对客价。下单时系统自动记录<strong>终端客户适当性检查结果</strong>与<strong>当时多家发行商比价快照（Best Execution 凭证）</strong>。</p>
+      <p>发行商最后确认或限价挂单执行期间，市场若走开可重报或拒单；成交前买方可申请改限价、改规模或撤单。成交后锁定经济条款与对客价，随后进入<strong>期初定盘（Fixing）</strong>、<strong>Final Term Sheet 出具与官方观察日历核对</strong>、<strong>托管行交割指令跟踪</strong>（未发送 → 已发托管 → 托管已确认），最终在起息日沿用确认后的定盘价与日历转入存续。</p>
+
+      <h2>不依赖发行商人工登录的按合约分权扭转机制</h2>
+      <p>海外实务中绝大多数投行发行商不会派人登录第三方分销 SaaS 手动点击确认按钮，因此系统以<strong>合约模式分权 + 人工代录/投行 API 双通道</strong>确保全流程零卡顿闭环：</p>
+      <div class="table-wrap"><table><thead><tr><th>合约通道类型</th><th>常规执行与回执方式</th><th>谁有权推进 Last Look / 定盘与 Final TS / 起息</th><th>隔离红线</th></tr></thead><tbody>
+        <tr><td>买方自有直签合约<br/><code>contractMode = own</code></td><td>① 买方机构管理员收到投行邮箱/Bloomberg/网银回执后<strong>人工代录回执</strong>（登记外部凭证号）；② 或一键触发<strong>投行直连 API 自动回执</strong></td><td><strong>买方机构管理员</strong>（具备权限）、分销台 Desk 或发行商门户</td><td>买方普通投顾与终端客户自助账号（<code>buyer_end_client</code>）<strong>严禁</strong>代录成交、定盘或起息</td></tr>
+        <tr><td>平台分销主合约<br/><code>contractMode = platform</code></td><td>① 平台对接投行 API 自动回推成交/定盘/ISIN/Final TS；② 未直连投行由<strong>分销台交易员 / 运营（Desk）</strong>按邮箱/Bloomberg 回执代录推进</td><td><strong>分销台交易台 / 平台管理员（Desk）</strong>或发行商门户</td><td>买方任何角色（含买方机构管理员）<strong>严禁</strong>越权代录平台合约的成交/定盘/起息</td></tr>
+      </tbody></table></div>
+
+      <h2>订单状态机与分阶段修改权限</h2>
+      <p>订单不允许无痕随意篡改，但实务中存在盘中改限价、成交后分账指定客户/托管行、录入修正定盘价与补充 TS 文档等刚需。因此按订单阶段严格限定可修改字段，<strong>每次修改必须填写原因并自动写入前后对比变更记录（Modification Log）</strong>：</p>
+      <div class="table-wrap"><table><thead><tr><th>状态阶段</th><th>允许修改 / 操作</th><th>冻结内容</th><th>操作权限</th></tr></thead><tbody>
+        <tr><td>待内部审批 / 委托执行中<br/><code>pending_approval</code> / <code>pending_last_look</code></td><td>修改名义本金/股数、下单方式与限价、终端客户（自助客户除外）、托管行、币种、上传 Indicative TS、发起撤单（Cancel）</td><td>发行商、产品结构与已锁对客价（跨阈值改大金额自动退回重审）</td><td>买方下单人/管理员、分销台</td></tr>
+        <tr><td>已成交待定盘与 TS<br/><code>confirmed</code></td><td>① 分配或变更终端客户与托管行、<strong>母单拆分子单（Block Allocation）</strong>；② 录入/修正各标的期初定盘价（Fixing）与关键日期；③ 分配 ISIN/Valoren、上传 Final TS 并微调官方观察日历</td><td>产品核心经济条款、发行商、对客价（严禁单边改价）</td><td>客户/分账：买方（非自助）或分销台；定盘/TS/ISIN：发行商或分销台</td></tr>
+        <tr><td>Final TS 已确认待托管<br/><code>ts_confirmed</code></td><td>发送并推进托管交割状态（未发送 → 已发托管 → 托管已确认）、补充上传交割/修订文档、确认起息转存续</td><td>经济条款、对客价、定盘价（修正需写明原因留痕）</td><td>托管跟踪：买方或分销台；起息入存续：分销台或发行商</td></tr>
+        <tr><td>已起息（存续中）<br/><code>settled</code></td><td>仅允许补充上传 TS 修订件/客户回执；若客户需提前退出，可从存续持仓发起<strong>提前平仓（Unwind）卖单</strong></td><td>历史成交参数、价格与定盘价全部冻结</td><td>文档补充：分销台/发行商；提前平仓：买方或分销台</td></tr>
+        <tr><td>终态关闭<br/><code>rejected_internal</code> / <code>declined_issuer</code> / <code>cancelled</code></td><td>全部只读，保留完整审计与变更时间线</td><td>全部字段</td><td>仅查看</td></tr>
+      </tbody></table></div>
 
       <h2>一张订单上有什么</h2>
       <div class="table-wrap"><table><thead><tr><th>锁定的内容</th><th>业务含义</th></tr></thead><tbody>
+        <tr><td>下单主体模式</td><td>区分<strong>机构代客下单（Agency）</strong>（EAM/券商/私行投顾替终端客户下单）与<strong>终端客户自主下单（Self-Directed）</strong>（获授权专业投资者用本人账号直连下单，系统硬隔离仅见本人账户且自动绑定其托管行与适当性资料）</td></tr>
         <tr><td>产品和全部条款</td><td>标的、期限、敲出、敲入、执行价、求解出来的那个数。成交后不再改结构</td></tr>
-        <tr><td>发行商</td><td>出票的那一家。其他家的报价不再使用</td></tr>
-        <tr><td>对客价</td><td>买方实际买入价。票据是票面价或发行价，AQ / DQ 是执行价加上已经谈妥的 UF</td></tr>
-        <tr><td>名义金额或每日股数</td><td>票据写名义本金。累计期权写每天买卖多少股，杠杆日按倍数放大</td></tr>
-        <tr><td>终端客户和托管行</td><td>钱和股票落在谁的账户。买方机构是下单的人，终端客户是这笔头寸的主人</td></tr>
+        <tr><td>发行商与 Best Execution 凭证</td><td>出票银行，以及下单时刻所有已释放发行商比价快照，满足监管最佳执行留档</td></tr>
+        <tr><td>对客价与内部价</td><td>买方和终端客户仅见对客价；发行商仅见本行裸价；分销台授权岗位见裸价、UF、毛利与 IB 返佣</td></tr>
+        <tr><td>下单币种</td><td>结算计价货币（USD、HKD、CNH、EUR 等 11 种）。当结算币种与标的报价币种不同时属于 Quanto（汇兑保护）结构</td></tr>
+        <tr><td>下单方式</td><td>按标的股票所属交易所动态适配：市价（Market）、限价（Limit，需指定挂钩标的与限价）、开盘价（Open）、收盘价（Close / MOC）、VWAP、TWAP、开收盘均价（APOC）。多标的跨市场篮子按各交易所支持集合取交集</td></tr>
+        <tr><td>交割类型与接股数量</td><td>票据写名义本金（可设单张面额并校验整除）。AQ / DQ / VAN 区分实物交割（Physical）与现金交割（Cash）：AQ / DQ 实物交割填写每日接股/累沽股数（并按观察天数、参考价与杠杆倍数测算参考与最大名义本金）；VAN 实物交割填写总接股/行权股数；现金交割填写名义本金与下单币种</td></tr>
+        <tr><td>期初定盘与文档流</td><td>成交后锁定各标的期初定盘价（Fixing Price）、交易日/起息日/估值日/到期日、ISIN/Valoren、Indicative TS、Final TS 及官方观察日历</td></tr>
+        <tr><td>终端客户、分账与托管行</td><td>钱和股票落在谁的账户。支持母单先锁规模再按客户拆分多笔子单，每笔独立跟踪托管指令状态</td></tr>
       </tbody></table></div>
 
-      <h2>订单从哪来</h2>
-      <div class="table-wrap"><table><thead><tr><th>来源</th><th>条款从哪来</th><th>之后怎么进存续</th></tr></thead><tbody>
-        <tr><td>询价接受</td><td>买方接受分销台释放的某一家对客价</td><td>成交并起息后，按这套条款开始观察</td></tr>
-        <tr><td>外面已经谈妥</td><td>电话或邮件里条款和价格都定了，再记进订单</td><td>同样从起息开始。少了一次系统里的多家比价</td></tr>
-        <tr><td>已发行票据再卖出</td><td>条款和 ISIN 来自一张已经在存续中的票据</td><td>买方买的是剩余期限，观察日接着原来的日历走，不重新询一个求解项</td></tr>
-        <tr><td>跟单里的一笔拼单被接受</td><td>条款来自市场上的那份跟单，对客价是这笔记下的票面价</td><td>名义金额是这笔拼单的金额。多笔拼单各成一张订单。见 <a href="../marketplace.html">Marketplace</a></td></tr>
+      <h2>订单从哪来（全市场场景覆盖）</h2>
+      <div class="table-wrap"><table><thead><tr><th>来源 / 场景</th><th>条款与价格来源</th><th>之后怎么进存续</th></tr></thead><tbody>
+        <tr><td>询价接受（机构代客 / 终端客户自主）</td><td>买方投顾或自助专业投资者接受已释放的对客价</td><td>成交定盘、确认 Final TS 与托管后，按锁定定盘价与日历起息</td></tr>
+        <tr><td>外面已经谈妥</td><td>电话或邮件里条款和价格都定了，再记进订单</td><td>同样完成定盘、Final TS 与托管后起息</td></tr>
+        <tr><td>已发行票据再卖出</td><td>条款和 ISIN 来自一张已经在存续中的票据</td><td>买方买的是剩余期限，观察日接着原来的日历走</td></tr>
+        <tr><td>跟单里的一笔拼单被接受</td><td>条款来自市场上的那份跟单，对客价是这笔记下的票面价</td><td>多笔拼单各成一张订单。见 <a href="../marketplace.html">Marketplace</a></td></tr>
+        <tr><td>母单拆分子单（Block Allocation）</td><td>母单统一成交拿到单一 ISIN 后，按金额拆分给多位终端客户与托管行</td><td>子单继承母单条款、定盘价与 ISIN，各自独立发托管并生成客户独立持仓</td></tr>
+        <tr><td>存续提前平仓（Unwind / Bid-Back）</td><td>持仓存续中途向原发行商询二级回购价后生成卖出方向平仓单</td><td>确认回购并交割后，提前结清或减仓对应存续持仓</td></tr>
       </tbody></table></div>
       <p>成交之后，交易台不再改这张单的价格。存续运营跟踪观察日，收入岗位按这笔 UF 和返佣记账。官方敲出水平和票息金额以发行商担任的计算代理人为准。</p>
     </article></main>

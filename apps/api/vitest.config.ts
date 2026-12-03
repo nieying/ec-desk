@@ -16,6 +16,31 @@ if (fs.existsSync(envPath)) {
   }
 }
 
+// 强制测试使用独立的 PostgreSQL 测试库与 Redis DB 1，严禁污染开发库数据
+function deriveTestDatabaseUrl(rawUrl?: string): string {
+  if (process.env.TEST_DATABASE_URL) return process.env.TEST_DATABASE_URL;
+  if (!rawUrl) return 'postgresql://simple@127.0.0.1:5432/ec_desk_test?schema=public';
+  try {
+    const u = new URL(rawUrl);
+    const dbName = u.pathname.replace(/^\//, '');
+    if (dbName && !dbName.endsWith('_test')) {
+      u.pathname = `/${dbName}_test`;
+    }
+    return u.toString();
+  } catch {
+    return rawUrl.replace(/\/ec_desk(\?|$)/, '/ec_desk_test$1');
+  }
+}
+
+function deriveTestRedisUrl(rawUrl?: string): string {
+  if (process.env.TEST_REDIS_URL) return process.env.TEST_REDIS_URL;
+  const base = rawUrl || 'redis://127.0.0.1:6379';
+  return base.replace(/\/\d+$/, '') + '/1';
+}
+
+process.env.DATABASE_URL = deriveTestDatabaseUrl(process.env.DATABASE_URL);
+process.env.REDIS_URL = deriveTestRedisUrl(process.env.REDIS_URL);
+
 export default defineConfig({
   test: {
     include: ['src/**/*.spec.ts'],

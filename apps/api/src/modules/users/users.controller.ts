@@ -1,5 +1,5 @@
-import {Body, Controller, Get, Inject, Param, Patch, Post, Query} from '@nestjs/common';
-import type {AuthUser, DataScope, RoleCode} from '@ec-desk/shared';
+import {Body, Controller, Delete, Get, Inject, Param, Patch, Post, Query} from '@nestjs/common';
+import type {AuthUser, DataScope, Permission, RoleCode, Side} from '@ec-desk/shared';
 import {CurrentUser, RequirePermissions} from '../../common/auth.decorators';
 import {SessionCtx, type AuthenticatedSession} from '../../common/session';
 import {UsersService} from './users.service';
@@ -12,6 +12,53 @@ export class UsersController {
   @RequirePermissions('user:read', 'user:manage')
   listRoles(@CurrentUser() user: AuthUser) {
     return this.users.listRoles(user);
+  }
+
+  @Post('roles')
+  @RequirePermissions('user:manage')
+  createRole(
+    @SessionCtx() session: AuthenticatedSession,
+    @Body()
+    body: {
+      code: string;
+      side: Side;
+      name: string;
+      description?: string;
+      permissions: Permission[];
+      canViewInternalPrice: boolean;
+      defaultDataScope: DataScope;
+    },
+  ) {
+    return this.users.createRole(session, body);
+  }
+
+  @Patch('roles/:code')
+  @RequirePermissions('user:manage')
+  updateRole(
+    @SessionCtx() session: AuthenticatedSession,
+    @Param('code') code: string,
+    @Body()
+    body: {
+      name: string;
+      description?: string;
+      permissions: Permission[];
+      canViewInternalPrice: boolean;
+      defaultDataScope: DataScope;
+    },
+  ) {
+    return this.users.updateRole(session, code, body);
+  }
+
+  @Post('roles/:code/reset')
+  @RequirePermissions('user:manage')
+  resetRole(@SessionCtx() session: AuthenticatedSession, @Param('code') code: string) {
+    return this.users.resetRole(session, code);
+  }
+
+  @Delete('roles/:code')
+  @RequirePermissions('user:manage')
+  deleteRole(@SessionCtx() session: AuthenticatedSession, @Param('code') code: string) {
+    return this.users.deleteRole(session, code);
   }
 
   @Get('users')
@@ -32,6 +79,7 @@ export class UsersController {
       roleCode: RoleCode;
       dataScope?: DataScope;
       coveredOrgIds?: string[];
+      linkedEndClientId?: string;
     },
   ) {
     return this.users.createUser(session, body);
@@ -48,6 +96,7 @@ export class UsersController {
       roleCode?: RoleCode;
       dataScope?: DataScope;
       coveredOrgIds?: string[];
+      linkedEndClientId?: string | null;
       status?: 'active' | 'disabled';
     },
   ) {

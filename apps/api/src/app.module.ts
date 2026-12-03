@@ -5,7 +5,9 @@ import {PermissionsGuard} from './common/permissions.guard';
 import {InfraModule} from './infra/infra.module';
 import {AuthModule} from './modules/auth/auth.module';
 import {CatalogModule} from './modules/catalog/catalog.module';
+import {ExportModule} from './modules/export/export.module';
 import {LifecycleModule} from './modules/lifecycle/lifecycle.module';
+import {MarketModule} from './modules/market/market.module';
 import {MarketplaceModule} from './modules/marketplace/marketplace.module';
 import {OrderModule} from './modules/order/order.module';
 import {OrgModule} from './modules/org/org.module';
@@ -21,10 +23,12 @@ import {UsersModule} from './modules/users/users.module';
     SystemModule,
     CatalogModule,
     OrgModule,
+    MarketModule,
     RfqModule,
     MarketplaceModule,
     OrderModule,
     LifecycleModule,
+    ExportModule,
   ],
   providers: [
     {provide: APP_GUARD, useClass: JwtAuthGuard},

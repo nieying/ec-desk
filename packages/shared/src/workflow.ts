@@ -1,18 +1,511 @@
 import type {
   ActiveSession,
+  ContractMode,
+  CustodianStatus,
   DelistReason,
+  EndClient,
+  EquityMarket,
   IssuerQuote,
   JoinOrder,
   LifecycleEvent,
   LifecyclePosition,
   MarketplaceListing,
+  OrderBookingInput,
+  OrderDocumentType,
+  OrderExecutionOption,
+  OrderExecutionType,
+  OrderFieldChange,
+  OrderQuantityMode,
   OrderStatus,
+  OrgContract,
+  OrgContractInput,
+  Organization,
+  ParsedUnderlying,
   RfqRequest,
+  SettlementType,
+  Side,
+  SuitabilityStatus,
   TradeOrder,
 } from './types';
 
 export function round2(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+// ======================== 下单币种、股票市场下单方式与实物接股引擎 ========================
+
+export const ORDER_CURRENCIES = [
+  'USD',
+  'HKD',
+  'CNH',
+  'EUR',
+  'GBP',
+  'SGD',
+  'CHF',
+  'JPY',
+  'AUD',
+  'CAD',
+  'NZD',
+] as const;
+
+export const ORDER_EXECUTION_LIST: Array<{
+  value: OrderExecutionType;
+  label: string;
+  enLabel: string;
+}> = [
+  {value: 'MARKET_PRICE', label: '市价 (Market)', enLabel: 'Market Price'},
+  {value: 'LIMIT_PRICE', label: '限价 (Limit)', enLabel: 'Limit Price'},
+  {value: 'MARKET_OPEN', label: '开盘价 (Open)', enLabel: 'Market Open'},
+  {value: 'MARKET_CLOSE', label: '收盘价 (Close / MOC)', enLabel: 'Market Close'},
+  {value: 'VWAP', label: '成交量加权均价 (VWAP)', enLabel: 'VWAP'},
+  {value: 'TWAP', label: '时间加权均价 (TWAP)', enLabel: 'TWAP'},
+  {value: 'APOC', label: '开盘与收盘均价 (APOC)', enLabel: 'Averaged Price of Open + Close'},
+];
+
+const MARKET_ORDER_RULES: Record<
+  EquityMarket,
+  {label: string; supported: OrderExecutionType[]; unsupportedReasons: Partial<Record<OrderExecutionType, string>>}
+> = {
+  US: {
+    label: '美股 (US)',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_OPEN', 'MARKET_CLOSE', 'VWAP', 'TWAP', 'APOC'],
+    unsupportedReasons: {},
+  },
+  HK: {
+    label: '港股 (HK)',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_OPEN', 'MARKET_CLOSE', 'VWAP', 'TWAP'],
+    unsupportedReasons: {
+      APOC: '港股交易所不提供开收盘均价 (APOC) 定盘',
+    },
+  },
+  CN: {
+    label: 'A股 / 陆股通 (CN)',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_CLOSE', 'VWAP', 'TWAP'],
+    unsupportedReasons: {
+      MARKET_OPEN: 'A股集合竞价流动性受限，发行商通常不接开盘价定盘',
+      APOC: 'A股不支持开收盘均价 (APOC)',
+    },
+  },
+  JP: {
+    label: '日股 (JP)',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_OPEN', 'MARKET_CLOSE', 'VWAP'],
+    unsupportedReasons: {
+      TWAP: '日股对冲台常规仅支持市价/限价/开收盘/VWAP',
+      APOC: '日股不支持开收盘均价 (APOC)',
+    },
+  },
+  EU: {
+    label: '欧股 (EU)',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_CLOSE', 'VWAP', 'TWAP', 'APOC'],
+    unsupportedReasons: {
+      MARKET_OPEN: '欧股主用收盘竞价或 VWAP 定盘，暂不开放开盘价',
+    },
+  },
+  OTHER: {
+    label: '其他市场',
+    supported: ['MARKET_PRICE', 'LIMIT_PRICE', 'MARKET_CLOSE', 'VWAP'],
+    unsupportedReasons: {
+      MARKET_OPEN: '该市场仅支持常规市价/限价/收盘价/VWAP',
+      TWAP: '该市场暂不支持 TWAP',
+      APOC: '该市场暂不支持 APOC',
+    },
+  },
+};
+
+const REFERENCE_SPOT_MAP: Record<string, number> = {
+  'NVDA.US': 138,
+  'AAPL.US': 228,
+  'TSLA.US': 345,
+  'META.US': 590,
+  'MSFT.US': 425,
+  'AMZN.US': 210,
+  'GOOGL.US': 178,
+  'AMD.US': 142,
+  '0700.HK': 415,
+  '9988.HK': 88,
+  '3690.HK': 168,
+  '1299.HK': 62,
+  '0005.HK': 72,
+  '9984.JP': 9200,
+  '7203.JP': 2750,
+  '600519.SS': 1520,
+  '000858.SZ': 145,
+};
+
+export function parseUnderlyingTicker(raw: string): ParsedUnderlying {
+  const cleaned = raw.trim().toUpperCase();
+  const code = cleaned || 'NVDA.US';
+  let market: EquityMarket = 'US';
+  let quoteCurrency = 'USD';
+
+  if (code.endsWith('.HK') || /^\d{4,5}$/.test(code)) {
+    market = 'HK';
+    quoteCurrency = 'HKD';
+  } else if (code.endsWith('.SS') || code.endsWith('.SH') || code.endsWith('.SZ')) {
+    market = 'CN';
+    quoteCurrency = 'CNH';
+  } else if (code.endsWith('.JP') || code.endsWith('.T')) {
+    market = 'JP';
+    quoteCurrency = 'JPY';
+  } else if (
+    code.endsWith('.EU') ||
+    code.endsWith('.PA') ||
+    code.endsWith('.DE') ||
+    code.endsWith('.AS')
+  ) {
+    market = 'EU';
+    quoteCurrency = 'EUR';
+  } else if (code.endsWith('.L') || code.endsWith('.LN')) {
+    market = 'EU';
+    quoteCurrency = 'GBP';
+  } else if (code.endsWith('.SW') || code.endsWith('.CH')) {
+    market = 'EU';
+    quoteCurrency = 'CHF';
+  } else if (code.endsWith('.SI') || code.endsWith('.SG')) {
+    market = 'OTHER';
+    quoteCurrency = 'SGD';
+  } else if (code.endsWith('.US') || /^[A-Z]{1,6}$/.test(code)) {
+    market = 'US';
+    quoteCurrency = 'USD';
+  } else {
+    market = 'OTHER';
+    quoteCurrency = 'USD';
+  }
+
+  const defaultSpotPrice =
+    REFERENCE_SPOT_MAP[code] ??
+    (quoteCurrency === 'HKD' ? 120 : quoteCurrency === 'JPY' ? 3000 : quoteCurrency === 'CNH' ? 100 : 150);
+
+  return {raw: cleaned, code, market, quoteCurrency, defaultSpotPrice};
+}
+
+export function parseUnderlyings(underlyingStr: string | undefined): ParsedUnderlying[] {
+  const parts = String(underlyingStr || '')
+    .split(/[,，/\s]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!parts.length) return [parseUnderlyingTicker('NVDA.US')];
+  const seen = new Set<string>();
+  const list: ParsedUnderlying[] = [];
+  for (const part of parts) {
+    const parsed = parseUnderlyingTicker(part);
+    if (!seen.has(parsed.code)) {
+      seen.add(parsed.code);
+      list.push(parsed);
+    }
+  }
+  return list;
+}
+
+/**
+ * 按标的股票所属市场（多标的跨市场取交集）计算可选的下单方式
+ */
+export function getAvailableOrderTypesForUnderlyings(underlyingStr: string | undefined): {
+  underlyings: ParsedUnderlying[];
+  markets: EquityMarket[];
+  marketSummary: string;
+  options: OrderExecutionOption[];
+  defaultOrderType: OrderExecutionType;
+} {
+  const underlyings = parseUnderlyings(underlyingStr);
+  const markets = Array.from(new Set(underlyings.map((u) => u.market)));
+  const marketLabels = markets.map((m) => MARKET_ORDER_RULES[m].label);
+  const marketSummary =
+    markets.length > 1
+      ? `跨市场篮子（${marketLabels.join(' + ')}，已按交易所交集过滤）`
+      : marketLabels[0] || '美股 (US)';
+
+  const options: OrderExecutionOption[] = ORDER_EXECUTION_LIST.map((item) => {
+    const blockerMarket = markets.find((m) => !MARKET_ORDER_RULES[m].supported.includes(item.value));
+    if (!blockerMarket) {
+      return {...item, supported: true};
+    }
+    const reason =
+      MARKET_ORDER_RULES[blockerMarket].unsupportedReasons[item.value] ||
+      `${MARKET_ORDER_RULES[blockerMarket].label}不支持 ${item.label}`;
+    return {...item, supported: false, disabledReason: reason};
+  });
+
+  const firstSupported = options.find((o) => o.supported)?.value ?? 'MARKET_PRICE';
+  return {
+    underlyings,
+    markets,
+    marketSummary,
+    options,
+    defaultOrderType: firstSupported,
+  };
+}
+
+export function getOrderExecutionLabel(orderType?: OrderExecutionType): string {
+  if (!orderType) return '市价 (Market)';
+  return ORDER_EXECUTION_LIST.find((o) => o.value === orderType)?.label || orderType;
+}
+
+export function normalizeSettlementType(raw?: string | number | null): SettlementType {
+  const v = String(raw ?? '').trim().toLowerCase();
+  if (v === '0' || v === 'cash') return 'Cash';
+  return 'Physical';
+}
+
+/**
+ * AQ / DQ / VAN 均支持选择交割类型（实物交割 Physical vs 现金交割 Cash）
+ */
+export function isSettlementSelectableProduct(productCode: string): boolean {
+  return ['AQ', 'DQ', 'VAN'].includes(productCode.toUpperCase());
+}
+
+/**
+ * 决定下单数量输入口径（参考最大结构化票据交易与 ec-web）：
+ * - AQ / DQ 实物交割：输入每日接股/累沽股数（shares_per_day）
+ * - VAN 实物交割：输入总接股/行权股数（total_shares）
+ * - 其他票据或现金交割：输入名义本金（notional）
+ */
+export function resolveOrderQuantityMode(
+  productCode: string,
+  settlementType?: SettlementType,
+): OrderQuantityMode {
+  const code = productCode.toUpperCase();
+  const st = settlementType ?? (isSettlementSelectableProduct(code) ? 'Physical' : undefined);
+  if ((code === 'AQ' || code === 'DQ') && st === 'Physical') {
+    return 'shares_per_day';
+  }
+  if (code === 'VAN' && st === 'Physical') {
+    return 'total_shares';
+  }
+  return 'notional';
+}
+
+/**
+ * 实物交割接股数量 → 测算参考名义本金 & 最大名义本金
+ * - AQ / DQ：
+ *   - Indicative Notional = sharesPerDay × totalDays × referenceSpotPrice
+ *   - Maximum Notional = leverageMultiplier × sharesPerDay × totalDays × (referenceSpotPrice × strike / 100)
+ * - VAN：
+ *   - Indicative / Effective Notional = totalShares × (referenceSpotPrice × strike / 100)
+ */
+export function calcPhysicalSharesNotional(params: {
+  productCode: string;
+  sharesPerDay?: number;
+  totalShares?: number;
+  referenceSpotPrice: number;
+  strikePct?: number;
+  totalDays?: number;
+  tenorMonths?: number;
+  normalLeveraged?: string;
+  leveragePct?: number;
+}): {
+  indicativeNotional: number;
+  maxNotional: number;
+  observationDays: number;
+  leverageMultiplier: number;
+  effectiveStrikePrice: number;
+} {
+  const code = params.productCode.toUpperCase();
+  const spot = Math.max(0, Number(params.referenceSpotPrice) || 0);
+  const strikePct = Number(params.strikePct) > 0 ? Number(params.strikePct) : 100;
+  const effectiveStrikePrice = round2(spot * (strikePct / 100));
+  const tenorMonths = Math.max(1, Number(params.tenorMonths) || 6);
+  const observationDays =
+    Number(params.totalDays) > 0 ? Math.round(Number(params.totalDays)) : Math.round(tenorMonths * 21);
+
+  const isLeveraged = String(params.normalLeveraged || 'Leveraged').toLowerCase() !== 'normal';
+  const leverageMultiplier = isLeveraged
+    ? (Number(params.leveragePct) > 0 ? Number(params.leveragePct) / 100 : 2)
+    : 1;
+
+  if (code === 'AQ' || code === 'DQ') {
+    const spd = Math.max(0, Math.round(Number(params.sharesPerDay) || 0));
+    const indicativeNotional = round2(spd * observationDays * spot);
+    const maxNotional = round2(leverageMultiplier * spd * observationDays * effectiveStrikePrice);
+    return {
+      indicativeNotional,
+      maxNotional,
+      observationDays,
+      leverageMultiplier,
+      effectiveStrikePrice,
+    };
+  }
+
+  // VAN Physical
+  const totalShares = Math.max(0, Math.round(Number(params.totalShares) || 0));
+  const indicativeNotional = round2(totalShares * effectiveStrikePrice);
+  return {
+    indicativeNotional,
+    maxNotional: indicativeNotional,
+    observationDays,
+    leverageMultiplier: 1,
+    effectiveStrikePrice,
+  };
+}
+
+/**
+ * 统一校验下单要素（前后端共用，保证绝对一致）
+ */
+export function validateOrderBooking(input: OrderBookingInput): {
+  valid: boolean;
+  error?: string;
+  quantityMode: OrderQuantityMode;
+  settlementType?: SettlementType;
+  finalNotional: number;
+  indicativeNotional?: number;
+  maxNotional?: number;
+  sharesPerDay?: number;
+  totalShares?: number;
+  limitCurrency?: string;
+} {
+  const currency = String(input.currency || '').trim().toUpperCase();
+  if (!ORDER_CURRENCIES.includes(currency as (typeof ORDER_CURRENCIES)[number])) {
+    return {
+      valid: false,
+      error: `不支持的下单币种：${currency || '空'}`,
+      quantityMode: 'notional',
+      finalNotional: 0,
+    };
+  }
+
+  const orderAvailability = getAvailableOrderTypesForUnderlyings(input.underlying);
+  const matchedOrderType = orderAvailability.options.find((o) => o.value === input.orderType);
+  if (!matchedOrderType || !matchedOrderType.supported) {
+    return {
+      valid: false,
+      error: matchedOrderType?.disabledReason || `当前标的（${orderAvailability.marketSummary}）不支持该下单方式`,
+      quantityMode: 'notional',
+      finalNotional: 0,
+    };
+  }
+
+  let limitCurrency: string | undefined;
+  if (input.orderType === 'LIMIT_PRICE') {
+    const targetCode = String(input.limitUnderlying || '').trim().toUpperCase();
+    const matchedUnderlying = orderAvailability.underlyings.find((u) => u.code === targetCode);
+    if (!matchedUnderlying) {
+      return {
+        valid: false,
+        error: '限价下单必须从挂钩标的中指定一只股票',
+        quantityMode: 'notional',
+        finalNotional: 0,
+      };
+    }
+    if (!Number.isFinite(input.limitPrice) || (input.limitPrice ?? 0) <= 0) {
+      return {
+        valid: false,
+        error: '限价下单必须填写大于 0 的限价价格',
+        quantityMode: 'notional',
+        finalNotional: 0,
+      };
+    }
+    limitCurrency = matchedUnderlying.quoteCurrency;
+  }
+
+  const selectable = isSettlementSelectableProduct(input.productCode);
+  const settlementType: SettlementType | undefined = selectable
+    ? input.settlementType ?? normalizeSettlementType(input.terms?.settlementType)
+    : undefined;
+  const quantityMode = resolveOrderQuantityMode(input.productCode, settlementType);
+
+  const primaryUnderlying = orderAvailability.underlyings[0];
+  const spotPrice =
+    Number(input.referenceSpotPrice) > 0
+      ? Number(input.referenceSpotPrice)
+      : primaryUnderlying.defaultSpotPrice;
+  const strikePct = Number(String(input.terms?.strike || '100').replace('%', '')) || 100;
+  const tenorMonths = Number(String(input.terms?.tenor || '6').replace(/\D/g, '')) || 6;
+  const totalDays = Number(input.terms?.totalDays || 0) || undefined;
+  const leveragePct = Number(String(input.terms?.leverage || '200').replace('%', '')) || 200;
+
+  if (quantityMode === 'shares_per_day') {
+    const spd = Number(input.sharesPerDay);
+    if (!Number.isInteger(spd) || spd <= 0) {
+      return {
+        valid: false,
+        error: `${input.productCode} 实物交割必须填写大于 0 的整数每日接股数量`,
+        quantityMode,
+        settlementType,
+        finalNotional: 0,
+      };
+    }
+    const calc = calcPhysicalSharesNotional({
+      productCode: input.productCode,
+      sharesPerDay: spd,
+      referenceSpotPrice: spotPrice,
+      strikePct,
+      totalDays,
+      tenorMonths,
+      normalLeveraged: input.terms?.normalLeveraged,
+      leveragePct,
+    });
+    return {
+      valid: true,
+      quantityMode,
+      settlementType,
+      sharesPerDay: spd,
+      indicativeNotional: calc.indicativeNotional,
+      maxNotional: calc.maxNotional,
+      finalNotional: calc.maxNotional || calc.indicativeNotional,
+      limitCurrency,
+    };
+  }
+
+  if (quantityMode === 'total_shares') {
+    const ts = Number(input.totalShares);
+    if (!Number.isInteger(ts) || ts <= 0) {
+      return {
+        valid: false,
+        error: 'VAN 实物交割必须填写大于 0 的整数总接股数量',
+        quantityMode,
+        settlementType,
+        finalNotional: 0,
+      };
+    }
+    const calc = calcPhysicalSharesNotional({
+      productCode: input.productCode,
+      totalShares: ts,
+      referenceSpotPrice: spotPrice,
+      strikePct,
+      tenorMonths,
+    });
+    return {
+      valid: true,
+      quantityMode,
+      settlementType,
+      totalShares: ts,
+      indicativeNotional: calc.indicativeNotional,
+      maxNotional: calc.maxNotional,
+      finalNotional: calc.indicativeNotional,
+      limitCurrency,
+    };
+  }
+
+  const finalNotional = Number(input.notional);
+  if (!Number.isFinite(finalNotional) || finalNotional <= 0) {
+    return {
+      valid: false,
+      error: '下单名义本金必须大于 0',
+      quantityMode,
+      settlementType,
+      finalNotional: 0,
+    };
+  }
+
+  if (input.denomination != null && input.denomination > 0) {
+    if (finalNotional % input.denomination !== 0) {
+      return {
+        valid: false,
+        error: `名义本金（${finalNotional.toLocaleString()}）必须能被票据面额（${input.denomination.toLocaleString()}）整除`,
+        quantityMode,
+        settlementType,
+        finalNotional: 0,
+      };
+    }
+  }
+
+  return {
+    valid: true,
+    quantityMode,
+    settlementType,
+    finalNotional: round2(finalNotional),
+    limitCurrency,
+  };
 }
 
 /**
@@ -121,16 +614,94 @@ export function computeGrossMargin(
 }
 
 /**
- * 买方是否可以对已释放的 RFQ 下单
- * 规则：必须存在已释放且未过期报价；AQ/DQ 若 koSettlementCycle === 'No' 不出现下单按钮
+ * 判断某求解项对买方而言是否“数值越高越好”
+ * - 票息/红利/返现类：越高对客收益越好
+ * - 票面价/发行价/执行价/费用类：越低对客买入成本或接股风险越低
  */
-export function canBuyerOrderRfq(rfq: RfqRequest): {allowed: boolean; reason?: string} {
-  if (rfq.status !== 'released' || !rfq.releasedQuoteId) {
+export function isHigherBetterSolveKey(solveKey: string): boolean {
+  return ['couponPA', 'conditionalCouponPA', 'bonus', 'cashRebate', 'capCoupon', 'floorCoupon'].includes(solveKey);
+}
+
+/**
+ * 在多条已释放对客报价中找出对买方最优的一条 quoteId
+ */
+export function getBestReleasedQuoteId(rfq: RfqRequest): string | null {
+  const released = rfq.issuerQuotes.filter((q) => q.status === 'released' && q.clientPrice != null);
+  if (!released.length) return null;
+  const higherBetter = isHigherBetterSolveKey(rfq.solveKey);
+  const sorted = [...released].sort((a, b) =>
+    higherBetter ? (b.clientPrice! - a.clientPrice!) : (a.clientPrice! - b.clientPrice!),
+  );
+  return sorted[0]?.id ?? null;
+}
+
+/**
+ * 模拟发行商内部裸价（辅助分销台快速联调多行比价与多报价释放）
+ * 依据求解项、期限、执行价/敲入线与发行商定价偏移生成贴合真实市场区间的裸价
+ */
+export function simulateIssuerNakedQuote(
+  solveKey: string,
+  terms: Record<string, string>,
+  issuerOrgId: string,
+): number {
+  const tenor = Math.max(1, Number(String(terms.tenor || '6').replace(/\D/g, '')) || 6);
+  const strike = Number(String(terms.strike || '80').replace('%', '')) || 80;
+  const kiType = terms.kiType || 'NONE';
+
+  // 按发行商构造稳定的差异化偏移，便于横向对比选优
+  const issuerBiasMap: Record<string, number> = {
+    'org-jpm': 0.35,
+    'org-gs': 0.65,
+    'org-ubs': 0.15,
+    'org-ms': -0.1,
+  };
+  let bias = issuerBiasMap[issuerOrgId];
+  if (bias === undefined) {
+    const hash = issuerOrgId.split('').reduce((acc, ch) => acc + ch.charCodeAt(0), 0);
+    bias = ((hash % 9) - 4) * 0.12;
+  }
+
+  if (['notePrice', 'issuePrice', 'bidPrice', 'offerPrice', 'userPremium'].includes(solveKey)) {
+    const base = 97.6 - Math.min(2.5, tenor * 0.08);
+    // 票面价越低对客越优，故偏移取反体现不同行竞争力
+    return round2(Math.max(85, Math.min(99.5, base - bias * 0.45)));
+  }
+
+  if (['couponPA', 'conditionalCouponPA', 'capCoupon', 'floorCoupon'].includes(solveKey)) {
+    const strikeAdj = (strike - 80) * 0.18;
+    const kiAdj = kiType === 'NONE' ? -1.2 : kiType === 'AKI' ? 0.6 : 0.2;
+    const tenorAdj = Math.max(-1.0, (12 - tenor) * 0.12);
+    const base = 14.4 + strikeAdj + kiAdj + tenorAdj + bias;
+    return round2(Math.max(4.5, Math.min(28, base)));
+  }
+
+  if (['bonus', 'cashRebate'].includes(solveKey)) {
+    return round2(Math.max(3, 8.5 + bias));
+  }
+
+  if (solveKey === 'strike') {
+    const base = 81.2 - bias * 0.8;
+    return round2(Math.max(60, Math.min(98, base)));
+  }
+
+  if (solveKey === 'uf') {
+    return round2(Math.max(0.2, 0.85 - bias * 0.2));
+  }
+
+  return round2(12.0 + bias);
+}
+
+/**
+ * 买方是否可以对已释放的 RFQ 下单
+ * 规则：必须存在已释放且未过期报价（如指定 quoteId 则校验该条报价）；AQ/DQ 若 koSettlementCycle === 'No' 不允许直接下单
+ */
+export function canBuyerOrderRfq(rfq: RfqRequest, quoteId?: string): {allowed: boolean; reason?: string} {
+  const releasedQuotes = rfq.issuerQuotes.filter((q) => q.status === 'released' && q.clientPrice != null);
+  if (rfq.status !== 'released' || !releasedQuotes.length) {
     return {allowed: false, reason: '当前询价尚无已释放的对客报价'};
   }
-  const released = rfq.issuerQuotes.find((q) => q.id === rfq.releasedQuoteId);
-  if (!released || released.status !== 'released' || released.clientPrice == null) {
-    return {allowed: false, reason: '已释放报价无效或已过期'};
+  if (quoteId && !releasedQuotes.some((q) => q.id === quoteId)) {
+    return {allowed: false, reason: '所选报价未释放或已失效'};
   }
   if ((rfq.productCode === 'AQ' || rfq.productCode === 'DQ') && rfq.terms.koSettlementCycle === 'No') {
     return {allowed: false, reason: '敲出结算周期为 No 时不允许直接下单'};
@@ -144,12 +715,16 @@ export function canBuyerOrderRfq(rfq: RfqRequest): {allowed: boolean; reason?: s
 export function projectRfqForSession(rfq: RfqRequest, session: ActiveSession): RfqRequest | null {
   if (session.side === 'buyer') {
     if (rfq.buyerOrgId !== session.buyerOrgId) return null;
+    // 买方可见所有已释放给买方的对客报价（支持多家比价选优），但严禁透出裸价/UF/毛利及未释放报价
     const releasedOnly: IssuerQuote[] = rfq.issuerQuotes
-      .filter((q) => q.id === rfq.releasedQuoteId && q.status === 'released')
+      .filter((q) => q.status === 'released' && q.clientPrice != null)
       .map((q) => ({
         id: q.id,
         issuerOrgId: q.issuerOrgId,
         issuerName: q.issuerName,
+        contractId: q.contractId,
+        contractName: q.contractName,
+        contractMode: q.contractMode,
         status: q.status,
         clientPrice: q.clientPrice,
         validUntil: q.validUntil,
@@ -199,9 +774,14 @@ export function projectOrderForSession(order: TradeOrder, session: ActiveSession
     if (order.issuerOrgId !== session.issuerOrgId) return null;
     return {
       ...order,
+      endClientId: '',
+      endClientName: '（对发行商匿名）',
+      custodianName: '由分销台运营协调',
       uf: 0,
       grossMargin: 0,
       ibRebateBps: 0,
+      // 发行商不可见竞争对手的 Best Execution 比价快照
+      bestExecutionSnapshot: undefined,
     };
   }
   return order;
@@ -513,14 +1093,309 @@ export function respondToReprice(order: TradeOrder, accept: boolean): TradeOrder
   };
 }
 
+// ======================== 订单全流程状态机、分阶段修改、适当性与母单拆单 ========================
+
+export interface OrderStatusMeta {
+  code: OrderStatus;
+  label: string;
+  badgeClass: string;
+  stepIndex: number; // 0: 下单审批, 1: 委托/Last Look, 2: 已成交待定盘TS, 3: TS已确认待托管, 4: 已起息入存续, -1: 异常终态
+  isTerminal: boolean;
+}
+
+export const ORDER_STATUS_META: Record<OrderStatus, OrderStatusMeta> = {
+  pending_approval: {code: 'pending_approval', label: '待内部审批', badgeClass: 'amber', stepIndex: 0, isTerminal: false},
+  rejected_internal: {code: 'rejected_internal', label: '内部审批否决', badgeClass: 'danger', stepIndex: -1, isTerminal: true},
+  pending_last_look: {code: 'pending_last_look', label: '委托执行 / Last Look', badgeClass: 'indigo', stepIndex: 1, isTerminal: false},
+  repriced: {code: 'repriced', label: '重报待买方确认', badgeClass: 'amber', stepIndex: 1, isTerminal: false},
+  declined_issuer: {code: 'declined_issuer', label: '发行商拒单 / 未成交', badgeClass: 'danger', stepIndex: -1, isTerminal: true},
+  cancelled: {code: 'cancelled', label: '已撤单关闭', badgeClass: 'danger', stepIndex: -1, isTerminal: true},
+  confirmed: {code: 'confirmed', label: '已成交 · 待定盘与 TS', badgeClass: 'teal', stepIndex: 2, isTerminal: false},
+  ts_confirmed: {code: 'ts_confirmed', label: 'Final TS 已确认 · 待托管', badgeClass: 'teal', stepIndex: 3, isTerminal: false},
+  settled: {code: 'settled', label: '已起息 · 进入存续', badgeClass: 'success', stepIndex: 4, isTerminal: true},
+};
+
+export function getOrderStatusMeta(status: OrderStatus): OrderStatusMeta {
+  return ORDER_STATUS_META[status] || ORDER_STATUS_META.confirmed;
+}
+
+export function getCustodianStatusLabel(status?: CustodianStatus): string {
+  if (status === 'sent') return '已发托管指令 · 待确认';
+  if (status === 'confirmed') return '托管行已确认交割';
+  return '待发送托管指令';
+}
+
+export function getOrderDocumentTypeLabel(type: OrderDocumentType): string {
+  const map: Record<OrderDocumentType, string> = {
+    indicative_ts: 'Indicative TS（意向条款书）',
+    final_ts: 'Final Term Sheet（成交条款书）',
+    client_confirm: '客户签单确认回执',
+    custodian_instruction: '托管行交割指令',
+    support_doc: '补充支持文档',
+  };
+  return map[type] || type;
+}
+
+const COMPLEX_PI_PRODUCTS = new Set(['AQ', 'DQ', 'STEP_SCN', 'VAN', 'BEN', 'DCN']);
+
+/**
+ * 适当性校验：结合终端客户 PI 资质与风险承受等级给出校验结论
+ */
+export function evaluateOrderSuitability(
+  client: {name: string; isPI: boolean; riskLevel: string} | null | undefined,
+  productCode: string,
+): {status: SuitabilityStatus; note: string} {
+  if (!client) {
+    return {
+      status: 'pending',
+      note: '尚未指定终端客户，分配客户后需补做适当性校验',
+    };
+  }
+  const needsStrictPi = COMPLEX_PI_PRODUCTS.has(productCode);
+  if (!client.isPI && needsStrictPi) {
+    return {
+      status: 'pending',
+      note: `${client.name} 非专业投资者（PI），该复杂/衍生结构需合规复核放行`,
+    };
+  }
+  if (!client.isPI) {
+    return {
+      status: 'pending',
+      note: `${client.name} 未标记专业投资者（PI），建议留存客户风险披露签字件`,
+    };
+  }
+  return {
+    status: 'passed',
+    note: `${client.name} 为专业投资者（PI · 风险等级 ${client.riskLevel}），符合 ${productCode} 适当性要求`,
+  };
+}
+
+/** 仅未成交阶段允许撤单 */
+export function canCancelOrderStatus(status: OrderStatus): boolean {
+  return status === 'pending_approval' || status === 'pending_last_look' || status === 'repriced';
+}
+
+export function applyOrderCancellation(order: TradeOrder, reason: string): TradeOrder {
+  if (!canCancelOrderStatus(order.status)) {
+    throw new Error('订单已成交或已关闭，不可直接撤单');
+  }
+  if (!reason.trim()) {
+    throw new Error('撤单必须填写原因');
+  }
+  return {
+    ...order,
+    status: 'cancelled',
+  };
+}
+
+export type OrderEditableField =
+  | 'notional'
+  | 'sharesPerDay'
+  | 'totalShares'
+  | 'denomination'
+  | 'currency'
+  | 'orderType'
+  | 'limitUnderlying'
+  | 'limitPrice'
+  | 'endClientId'
+  | 'custodianOrgId'
+  | 'isin'
+  | 'valoren'
+  | 'fixingPrices'
+  | 'tradeDate'
+  | 'issueDate'
+  | 'finalValuationDate'
+  | 'maturityDate';
+
+export type IssuerExecutionChannel = 'issuer_portal' | 'desk_proxy' | 'buyer_own_proxy' | 'issuer_api';
+
+export interface IssuerExecutionAccess {
+  allowed: boolean;
+  channel?: IssuerExecutionChannel;
+  reason?: string;
+}
+
+/**
+ * 判定当前角色是否可以对该订单执行「发行商侧流转动作」（Last Look 成交确认 / 录入期初定盘与 Final TS / 确认起息）：
+ * - issuer：始终允许（发行商门户直连）
+ * - desk：始终允许（分销台通过 API / Bloomberg / 邮件代录推进）
+ * - buyer：按合约分权 —— 仅允许非终端客户自助账号对「买方自有直签合约 (contractMode === 'own')」代录发行商回执；
+ *          平台分销合约 (platform) 严禁买方越权代录，由分销台 Desk 或投行 API 闭环。
+ */
+export function canActAsIssuerExecution(
+  order: Pick<TradeOrder, 'contractMode'>,
+  side: Side,
+  options?: {isSelfDirectedEndClient?: boolean},
+): IssuerExecutionAccess {
+  if (side === 'issuer') {
+    return {allowed: true, channel: 'issuer_portal'};
+  }
+  if (side === 'desk') {
+    return {allowed: true, channel: 'desk_proxy'};
+  }
+  if (options?.isSelfDirectedEndClient) {
+    return {allowed: false, reason: '终端客户自主账号不可代录发行商成交、定盘或起息'};
+  }
+  if (order.contractMode === 'own') {
+    return {allowed: true, channel: 'buyer_own_proxy'};
+  }
+  return {
+    allowed: false,
+    reason: '该订单走平台分销合约，需由分销台交易台（Desk）或投行通道确认，买方不可代录',
+  };
+}
+
+/**
+ * 分阶段、分角色可修改字段白名单：
+ * - 成交前 (pending_approval / pending_last_look)：买方与分销台可改规模、限价、下单方式、币种、客户、托管行；发行商只读（走重报）
+ *   注意：终端客户自主下单模式下禁止改绑 endClientId
+ * - 成交后待定盘/待托管 (confirmed / ts_confirmed)：锁定价格/期限/标的/规模；
+ *   买方（非自助）可补录/分配客户与托管行；若为买方自有直签合约且具备定盘权限，也可代录 ISIN/定盘/日期；
+ *   发行商与分销台可录 ISIN/Valoren/期初定盘价/关键日期
+ * - 已起息或终态：字段全部冻结（仅支持补传修订文档留痕）
+ */
+export function getEditableOrderFields(
+  order: Pick<TradeOrder, 'status' | 'isSplitParent' | 'contractMode'>,
+  side: Side,
+  options?: {isSelfDirectedEndClient?: boolean; canConfirmTs?: boolean},
+): OrderEditableField[] {
+  const isSelfClient = Boolean(options?.isSelfDirectedEndClient);
+  if (order.status === 'pending_approval' || order.status === 'pending_last_look') {
+    if (side === 'issuer') return [];
+    const fields: OrderEditableField[] = [
+      'notional',
+      'sharesPerDay',
+      'totalShares',
+      'denomination',
+      'currency',
+      'orderType',
+      'limitUnderlying',
+      'limitPrice',
+      'custodianOrgId',
+    ];
+    if (!isSelfClient) {
+      fields.push('endClientId');
+    }
+    return fields;
+  }
+
+  if (order.status === 'confirmed' || order.status === 'ts_confirmed') {
+    if (side === 'buyer') {
+      if (isSelfClient || order.isSplitParent) return ['custodianOrgId'];
+      const fields: OrderEditableField[] = ['endClientId', 'custodianOrgId'];
+      if (order.contractMode === 'own' && options?.canConfirmTs) {
+        fields.push('isin', 'valoren', 'fixingPrices', 'tradeDate', 'issueDate', 'finalValuationDate', 'maturityDate');
+      }
+      return fields;
+    }
+    if (side === 'issuer') {
+      return ['isin', 'valoren', 'fixingPrices', 'tradeDate', 'issueDate', 'finalValuationDate', 'maturityDate'];
+    }
+    // desk 分销台运营可维护客户分配、托管行及定盘/证券编码日期
+    const fields: OrderEditableField[] = [
+      'custodianOrgId',
+      'isin',
+      'valoren',
+      'fixingPrices',
+      'tradeDate',
+      'issueDate',
+      'finalValuationDate',
+      'maturityDate',
+    ];
+    if (!order.isSplitParent) {
+      fields.push('endClientId');
+    }
+    return fields;
+  }
+
+  return [];
+}
+
+export function buildOrderFieldDiffs(
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  labels: Record<string, string>,
+): OrderFieldChange[] {
+  const changes: OrderFieldChange[] = [];
+  for (const [field, label] of Object.entries(labels)) {
+    const prevRaw = before[field];
+    const nextRaw = after[field];
+    const prevStr = prevRaw == null || prevRaw === '' ? '—' : typeof prevRaw === 'object' ? JSON.stringify(prevRaw) : String(prevRaw);
+    const nextStr = nextRaw == null || nextRaw === '' ? '—' : typeof nextRaw === 'object' ? JSON.stringify(nextRaw) : String(nextRaw);
+    if (prevStr !== nextStr) {
+      changes.push({field, label, oldValue: prevStr, newValue: nextStr});
+    }
+  }
+  return changes;
+}
+
+export interface SplitAllocationItem {
+  endClientId: string;
+  custodianOrgId?: string;
+  notional: number;
+}
+
+/**
+ * 母单拆分子单校验：
+ * - 仅已成交未起息（confirmed / ts_confirmed）且非已拆母单、非子单、非平仓单允许拆账
+ * - 至少拆分为 2 笔子单，每笔金额 > 0
+ * - 金额总和必须严格等于母单名义本金（容差 0.01）
+ * - 若母单设定了单张面额 denomination，每笔子单金额需整除面额
+ */
+export function validateSplitAllocations(
+  order: Pick<TradeOrder, 'status' | 'notional' | 'denomination' | 'isSplitParent' | 'parentOrderId' | 'direction'>,
+  allocations: SplitAllocationItem[],
+): {valid: boolean; error?: string} {
+  if (order.status !== 'confirmed' && order.status !== 'ts_confirmed') {
+    return {valid: false, error: '仅已成交且尚未起息的订单允许母单拆分子单'};
+  }
+  if (order.isSplitParent) {
+    return {valid: false, error: '该母单已完成拆账，请直接操作各笔子单'};
+  }
+  if (order.parentOrderId) {
+    return {valid: false, error: '子单不可再次拆分'};
+  }
+  if (order.direction === 'unwind') {
+    return {valid: false, error: '提前平仓单不支持母单拆分'};
+  }
+  if (!Array.isArray(allocations) || allocations.length < 2) {
+    return {valid: false, error: '母单拆账至少需要拆分至 2 笔子单'};
+  }
+  let sum = 0;
+  for (let i = 0; i < allocations.length; i++) {
+    const item = allocations[i];
+    if (!item.endClientId?.trim()) {
+      return {valid: false, error: `第 ${i + 1} 笔子单必须指定终端客户`};
+    }
+    const amt = Number(item.notional);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return {valid: false, error: `第 ${i + 1} 笔子单名义金额必须大于 0`};
+    }
+    if (order.denomination && order.denomination > 0 && Math.abs(amt % order.denomination) > 1e-6) {
+      return {
+        valid: false,
+        error: `第 ${i + 1} 笔子单金额 ${amt} 需为单张面额 ${order.denomination} 的整数倍`,
+      };
+    }
+    sum = round2(sum + amt);
+  }
+  if (Math.abs(sum - round2(order.notional)) > 0.01) {
+    return {
+      valid: false,
+      error: `各子单名义本金合计（${sum.toLocaleString()}）必须严格等于母单总额（${order.notional.toLocaleString()}）`,
+    };
+  }
+  return {valid: true};
+}
+
 export function calcOrderRevenue(order: TradeOrder): {
   ufAmount: number;
   grossMarginAmount: number;
   ibRebateAmount: number;
   netDeskRevenue: number;
 } {
-  const validStatuses: OrderStatus[] = ['confirmed', 'settled'];
-  if (!validStatuses.includes(order.status)) {
+  const validStatuses: OrderStatus[] = ['confirmed', 'ts_confirmed', 'settled'];
+  if (!validStatuses.includes(order.status) || order.direction === 'unwind' || order.isSplitParent) {
     return {ufAmount: 0, grossMarginAmount: 0, ibRebateAmount: 0, netDeskRevenue: 0};
   }
   const ufAmount = round2(order.notional * (order.uf / 100));
@@ -534,297 +1409,123 @@ export function calcOrderRevenue(order: TradeOrder): {
   };
 }
 
-// ======================== 存续观察推演引擎 ========================
+// 存续观察推演引擎已迁至 lifecycleEngine.ts（统一从 index.ts 导出 simulateNextObservation / evaluateLifecycleObservation / generateObservationSchedule）
 
-export function simulateNextObservation(
-  pos: LifecyclePosition,
-  observedPricePct: number,
-  date: string,
-): LifecyclePosition {
-  if (pos.status !== 'active') {
-    throw new Error('该持仓已结束存续，不可继续记录观察事件');
+// ======================== SaaS 机构合约配置校验引擎 ========================
+
+export interface ValidatedOrgContract {
+  name: string;
+  mode: ContractMode;
+  issuerOrgId: string;
+  issuerOrgIds: string[];
+  productCodes: string[];
+  custodianOrgIds: string[];
+  defaultUfBps: number;
+  allowQuote: boolean;
+  allowOrder: boolean;
+  channelAccount?: string;
+  lastLookEnabled: boolean;
+  effectiveDate: string;
+  status: 'active' | 'inactive';
+}
+
+export function getContractModeLabel(mode?: ContractMode): string {
+  return mode === 'own' ? '机构自有直签' : '平台分销通道';
+}
+
+/**
+ * 校验机构 × 发行商合约通道配置（1 条合约 = 1 家买方机构 ↔ 1 家发行商 × 1 条通道）：
+ * 1. 仅允许为买方机构配置合约；
+ * 2. 必须且仅绑定 1 家平台活跃发行商（issuerOrgId）；
+ * 3. 所选适用产品不可超过平台给该机构开通的产品白名单（若配置了 allowedProducts）；
+ * 4. 至少开启「允许询价」或「允许下单」之一（且若开启下单须同时允许询价，或按配置清晰约束）；
+ * 5. 默认合约价差 / UF 必须在 0 ~ 500 bps 范围内。
+ */
+export function validateOrgContractInput(
+  input: OrgContractInput,
+  org: Pick<Organization, 'id' | 'name' | 'roleType' | 'allowedProducts' | 'allowedIssuers'>,
+  activeIssuerIds: string[],
+  catalogProductCodes: string[],
+  issuerDisplayName?: string,
+): ValidatedOrgContract {
+  if (org.roleType !== 'buyer') {
+    throw new Error('仅买方机构支持配置发行商合约');
+  }
+  const mode: ContractMode = input.mode === 'own' ? 'own' : 'platform';
+
+  const issuerSet = new Set(activeIssuerIds);
+  const rawIssuerIds = input.issuerOrgId
+    ? [input.issuerOrgId]
+    : Array.from(new Set((input.issuerOrgIds || []).filter(Boolean)));
+  if (!rawIssuerIds.length) {
+    throw new Error('请选择 1 家发行商');
+  }
+  if (rawIssuerIds.length > 1) {
+    throw new Error('每条合约对应单一发行商，请按发行商逐家配置');
+  }
+  const issuerOrgId = rawIssuerIds[0];
+  if (!issuerSet.has(issuerOrgId)) {
+    throw new Error(`存在无效或未启用的发行商：${issuerOrgId}`);
   }
 
-  const nextPeriod = pos.currentPeriod + 1;
-  const isFinal = nextPeriod >= pos.totalPeriods;
-  const stepdown = pos.koStepdownPct ?? 0;
-  const effectiveKoPct = pos.koPct != null ? round2(pos.koPct - Math.max(0, nextPeriod - 1) * stepdown) : undefined;
-  const inGuaranteed = nextPeriod <= pos.guaranteedPeriods;
-  const events = [...pos.events];
-  const makeEvent = (
-    type: LifecycleEvent['type'],
-    summary: string,
-    cashAmount: number,
-    sharesCount?: number,
-  ): LifecycleEvent => ({
-    id: `ev-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-    date,
-    type,
-    observedPrice: observedPricePct,
-    summary,
-    cashAmount: round2(cashAmount),
-    sharesCount,
-    verifiedByCalcAgent: true,
-  });
+  const fallbackName = `${issuerDisplayName || issuerOrgId} · ${mode === 'own' ? '自有直签' : '平台分销'}`;
+  const name = (input.name || '').trim() || fallbackName;
 
-  // AQ / DQ 每日累股引擎
-  if (pos.productCode === 'AQ' || pos.productCode === 'DQ') {
-    const isAq = pos.productCode === 'AQ';
-    const koHit =
-      pos.koPct != null &&
-      (isAq ? observedPricePct >= pos.koPct : observedPricePct <= pos.koPct);
-    if (koHit) {
-      events.push(
-        makeEvent(
-          'ko',
-          `${pos.productCode} 触及敲出线（${observedPricePct}%），停止继续累股，已累 ${pos.accumulatedShares} 股按本期交割`,
-          0,
-          pos.accumulatedShares,
-        ),
-      );
-      return {
-        ...pos,
-        currentPeriod: nextPeriod,
-        status: 'knocked_out',
-        events,
-      };
+  const catalogSet = new Set(catalogProductCodes);
+  const productCodes = Array.from(new Set((input.productCodes || []).filter(Boolean)));
+  if (!productCodes.length) {
+    throw new Error('请至少选择 1 个适用产品');
+  }
+  const invalidProducts = productCodes.filter((code) => !catalogSet.has(code));
+  if (invalidProducts.length) {
+    throw new Error(`存在未定义的产品代码：${invalidProducts.join(', ')}`);
+  }
+  const allowedProducts = Array.isArray(org.allowedProducts) ? org.allowedProducts : [];
+  if (allowedProducts.length) {
+    const unauthorizedProducts = productCodes.filter((code) => !allowedProducts.includes(code));
+    if (unauthorizedProducts.length) {
+      throw new Error(`不可越权开启平台未授权的产品：${unauthorizedProducts.join(', ')}`);
     }
-    const baseShares = Number(pos.terms.sharesPerDay || 1000);
-    const lev = (pos.leveragePct ?? 200) / 100;
-    const unfavorable = isAq ? observedPricePct < pos.strikePct : observedPricePct > pos.strikePct;
-    const todayShares = unfavorable ? Math.round(baseShares * lev) : baseShares;
-    const newTotal = pos.accumulatedShares + todayShares;
-    events.push(
-      makeEvent(
-        'aq_accrual',
-        `第 ${nextPeriod} 日观察 ${observedPricePct}%（${unfavorable ? `不利日按 ${lev}x` : '正常 1x'}），累计 +${todayShares} 股`,
-        0,
-        todayShares,
-      ),
-    );
-    return {
-      ...pos,
-      currentPeriod: nextPeriod,
-      accumulatedShares: newTotal,
-      status: isFinal ? 'matured_par' : 'active',
-      events,
-    };
   }
 
-  // 敲入判定（AKI 存续中跌破；EKI 到期日看）
-  let kiTriggered = pos.kiTriggered;
-  if (pos.kiType === 'AKI' && pos.kiPct != null && observedPricePct < pos.kiPct && !kiTriggered) {
-    kiTriggered = true;
-    events.push(makeEvent('ki', `AKI 跌破敲入线 ${pos.kiPct}%（观察值 ${observedPricePct}%），敲入标记改为是`, 0));
-  } else if (pos.kiType === 'EKI' && isFinal && pos.kiPct != null && observedPricePct < pos.kiPct) {
-    kiTriggered = true;
-    events.push(makeEvent('ki', `EKI 到期跌破敲入线 ${pos.kiPct}%（到期值 ${observedPricePct}%），触发敲入`, 0));
+  const defaultUfBps = Number(input.defaultUfBps ?? 0);
+  if (!Number.isFinite(defaultUfBps) || defaultUfBps < 0 || defaultUfBps > 500) {
+    throw new Error('合约默认价差 / UF 需在 0 ~ 500 bps 之间');
   }
 
-  const periodCoupon = pos.couponRatePa != null ? round2(pos.notional * (pos.couponRatePa / 100 / 12)) : 0;
-
-  // Step-down SCN 雪球：票息先滚存，敲入后停止滚存；敲出时本金+已滚存；到期敲入按杠杆算亏损
-  if (pos.productCode === 'STEP_SCN') {
-    let accrued = pos.accruedCouponAmount;
-    if (!kiTriggered) {
-      accrued = round2(accrued + periodCoupon);
-    }
-    if (!inGuaranteed && effectiveKoPct != null && observedPricePct >= effectiveKoPct) {
-      const totalBack = round2(pos.notional + accrued);
-      events.push(
-        makeEvent(
-          'ko',
-          `第 ${nextPeriod} 期敲出（${observedPricePct}% >= ${effectiveKoPct}%），兑付本金与累计滚存 ${accrued.toLocaleString()}`,
-          totalBack,
-        ),
-      );
-      return {
-        ...pos,
-        currentPeriod: nextPeriod,
-        kiTriggered,
-        accruedCouponAmount: accrued,
-        paidCouponAmount: round2(pos.paidCouponAmount + accrued),
-        status: 'knocked_out',
-        events,
-      };
-    }
-    if (isFinal) {
-      if (kiTriggered && observedPricePct < pos.strikePct) {
-        const dropPct = (pos.strikePct - observedPricePct) / pos.strikePct;
-        const lev = (pos.leveragePct ?? 100) / 100;
-        const loss = Math.min(pos.notional, pos.notional * dropPct * lev);
-        const back = round2(pos.notional - loss);
-        events.push(
-          makeEvent(
-            'mature_shares',
-            `到期已敲入且低于执行价 ${pos.strikePct}%（杠杆 ${lev * 100}%），滚存不付，净返还 ${back.toLocaleString()}`,
-            back,
-          ),
-        );
-        return {
-          ...pos,
-          currentPeriod: nextPeriod,
-          kiTriggered,
-          accruedCouponAmount: 0,
-          status: 'matured_shares',
-          events,
-        };
-      }
-      const totalBack = round2(pos.notional + accrued);
-      events.push(
-        makeEvent('mature_par', `持有到期未发生亏损，兑付本金与滚存 ${accrued.toLocaleString()}`, totalBack),
-      );
-      return {
-        ...pos,
-        currentPeriod: nextPeriod,
-        kiTriggered,
-        accruedCouponAmount: accrued,
-        paidCouponAmount: round2(pos.paidCouponAmount + accrued),
-        status: 'matured_par',
-        events,
-      };
-    }
-    events.push(
-      makeEvent(
-        'observation',
-        kiTriggered
-          ? `第 ${nextPeriod} 期观察 ${observedPricePct}%（已敲入，停止滚存）`
-          : `第 ${nextPeriod} 期观察 ${observedPricePct}%，滚存条件票息 ${periodCoupon.toLocaleString()}`,
-        0,
-      ),
-    );
-    return {
-      ...pos,
-      currentPeriod: nextPeriod,
-      kiTriggered,
-      accruedCouponAmount: accrued,
-      events,
-    };
+  const allowQuote = input.allowQuote !== false;
+  const allowOrder = input.allowOrder !== false;
+  const status: 'active' | 'inactive' = input.status === 'inactive' ? 'inactive' : 'active';
+  if (status === 'active' && !allowQuote && !allowOrder) {
+    throw new Error('生效中的合约须至少开启「允许询价」或「允许下单」之一');
   }
 
-  // Phoenix 凤凰：票息障碍与敲出分开，支持 Memory 补息
-  if (pos.productCode === 'PHOENIX') {
-    const couponBarrier = pos.couponBarrierPct ?? 85;
-    let missed = pos.missedPeriods;
-    let paidNow = 0;
-    if (observedPricePct >= couponBarrier) {
-      if (pos.couponType === 'Memory') {
-        paidNow = round2(periodCoupon * (1 + missed));
-        missed = 0;
-      } else {
-        paidNow = periodCoupon;
-      }
-      events.push(makeEvent('coupon', `第 ${nextPeriod} 期高于票息障碍 ${couponBarrier}%，派发票息 ${paidNow.toLocaleString()}`, paidNow));
-    } else {
-      if (pos.couponType === 'Memory') missed += 1;
-      events.push(makeEvent('observation', `第 ${nextPeriod} 期低于票息障碍 ${couponBarrier}%，当期不派息`, 0));
-    }
-    const newPaid = round2(pos.paidCouponAmount + paidNow);
-    if (!inGuaranteed && effectiveKoPct != null && observedPricePct >= effectiveKoPct) {
-      events.push(makeEvent('ko', `第 ${nextPeriod} 期触发敲出（${observedPricePct}% >= ${effectiveKoPct}%），返还本金`, pos.notional));
-      return {
-        ...pos,
-        currentPeriod: nextPeriod,
-        kiTriggered,
-        missedPeriods: missed,
-        paidCouponAmount: newPaid,
-        status: 'knocked_out',
-        events,
-      };
-    }
-    if (isFinal) {
-      const shouldDeliver = (pos.kiType === 'NONE' || kiTriggered) && observedPricePct < pos.strikePct;
-      if (shouldDeliver) {
-        const shares = Math.round(pos.notional / (pos.initialPrice * (pos.strikePct / 100)));
-        events.push(makeEvent('mature_shares', `到期接股票 ${shares.toLocaleString()} 股`, 0, shares));
-        return {...pos, currentPeriod: nextPeriod, kiTriggered, missedPeriods: missed, paidCouponAmount: newPaid, status: 'matured_shares', events};
-      }
-      events.push(makeEvent('mature_par', '到期本金全额返还', pos.notional));
-      return {...pos, currentPeriod: nextPeriod, kiTriggered, missedPeriods: missed, paidCouponAmount: newPaid, status: 'matured_par', events};
-    }
-    return {...pos, currentPeriod: nextPeriod, kiTriggered, missedPeriods: missed, paidCouponAmount: newPaid, events};
+  const effectiveDate = (input.effectiveDate || '').trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(effectiveDate)) {
+    throw new Error('合约生效日期格式需为 YYYY-MM-DD');
   }
 
-  // 通用 FCN / Step-down FCN / WRA / ELN / BEN
-  const paysPeriodicCoupon = ['FCN', 'STEP_FCN', 'WRA'].includes(pos.productCode);
-  let newPaid = pos.paidCouponAmount;
-  if (paysPeriodicCoupon && periodCoupon > 0) {
-    newPaid = round2(newPaid + periodCoupon);
-  }
+  const custodianOrgIds = Array.from(new Set((input.custodianOrgIds || []).filter(Boolean)));
+  const channelAccount = (input.channelAccount || '').trim() || undefined;
 
-  if (!inGuaranteed && effectiveKoPct != null && observedPricePct >= effectiveKoPct) {
-    const payout = round2(pos.notional + (paysPeriodicCoupon ? periodCoupon : 0));
-    events.push(
-      makeEvent(
-        'ko',
-        `第 ${nextPeriod} 期触发敲出（${observedPricePct}% >= ${effectiveKoPct}%），兑付 ${payout.toLocaleString()}`,
-        payout,
-      ),
-    );
-    return {
-      ...pos,
-      currentPeriod: nextPeriod,
-      kiTriggered,
-      paidCouponAmount: newPaid,
-      status: 'knocked_out',
-      events,
-    };
-  }
-
-  if (paysPeriodicCoupon && !isFinal) {
-    events.push(
-      makeEvent(
-        'coupon',
-        inGuaranteed
-          ? `第 ${nextPeriod} 期仍在保证期内，仅付固定票息 ${periodCoupon.toLocaleString()}`
-          : `第 ${nextPeriod} 期未敲出（${observedPricePct}% < ${effectiveKoPct}%），付固定票息 ${periodCoupon.toLocaleString()}`,
-        periodCoupon,
-      ),
-    );
-  }
-
-  if (isFinal) {
-    const shouldDeliver = (pos.kiType === 'NONE' || kiTriggered) && observedPricePct < pos.strikePct;
-    if (shouldDeliver) {
-      const strikePrice = pos.initialPrice * (pos.strikePct / 100);
-      const shares = Math.round(pos.notional / strikePrice);
-      events.push(
-        makeEvent(
-          'mature_shares',
-          `到期跌破执行价 ${pos.strikePct}%，按执行价交割 ${shares.toLocaleString()} 股（市值约 ${round2(shares * pos.initialPrice * (observedPricePct / 100)).toLocaleString()}）`,
-          paysPeriodicCoupon ? periodCoupon : 0,
-          shares,
-        ),
-      );
-      return {
-        ...pos,
-        currentPeriod: nextPeriod,
-        kiTriggered,
-        paidCouponAmount: newPaid,
-        status: 'matured_shares',
-        events,
-      };
-    }
-    const parBack = round2(pos.notional + (paysPeriodicCoupon ? periodCoupon : 0));
-    events.push(makeEvent('mature_par', `到期未触发接股，返还本金与当期收益 ${parBack.toLocaleString()}`, parBack));
-    return {
-      ...pos,
-      currentPeriod: nextPeriod,
-      kiTriggered,
-      paidCouponAmount: newPaid,
-      status: 'matured_par',
-      events,
-    };
-  }
-
-  if (!paysPeriodicCoupon) {
-    events.push(makeEvent('observation', `第 ${nextPeriod} 期观察 ${observedPricePct}%`, 0));
-  }
   return {
-    ...pos,
-    currentPeriod: nextPeriod,
-    kiTriggered,
-    paidCouponAmount: newPaid,
-    events,
+    name,
+    mode,
+    issuerOrgId,
+    issuerOrgIds: [issuerOrgId],
+    productCodes,
+    custodianOrgIds,
+    defaultUfBps: Math.round(defaultUfBps),
+    allowQuote,
+    allowOrder,
+    channelAccount,
+    lastLookEnabled: Boolean(input.lastLookEnabled),
+    effectiveDate,
+    status,
   };
+}
+
+/** 筛出某买方机构当前处于生效状态的合约 */
+export function getActiveContractsForOrg(contracts: OrgContract[], orgId: string): OrgContract[] {
+  return contracts.filter((c) => c.orgId === orgId && c.status === 'active');
 }

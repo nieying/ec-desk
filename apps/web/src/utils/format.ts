@@ -48,6 +48,8 @@ export const ORDER_SOURCE_LABEL: Record<OrderSource, string> = {
   external: '外部谈妥',
   secondary: '二级再卖',
   marketplace: '跟单拼单',
+  split: '母单拆账',
+  unwind: '提前平仓',
 };
 
 export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
@@ -56,13 +58,16 @@ export const ORDER_STATUS_LABEL: Record<OrderStatus, string> = {
   pending_last_look: '待 Last Look',
   repriced: '重报待确认',
   declined_issuer: '发行商拒单',
-  confirmed: '已成交锁定',
+  confirmed: '已成交待定盘',
+  ts_confirmed: 'Final TS 已确认',
   settled: '已起息存续',
+  cancelled: '已撤单',
 };
 
 export const POS_STATUS_LABEL: Record<string, string> = {
   active: '存续观察中',
   knocked_out: '已提前敲出',
+  early_redeemed: '已提前平仓赎回',
   matured_par: '到期还本',
   matured_shares: '到期接股/亏损',
 };

@@ -69,6 +69,6 @@ describe('安全加密、JWT 与 TOTP 2FA 工具', () => {
 
     const uri = buildOtpAuthUri('admin@easyconnect.io', secret);
     expect(uri).toContain(`secret=${secret}`);
-    expect(uri).toContain('issuer=EasyConnect');
+    expect(uri).toContain(`issuer=${encodeURIComponent('S&P')}`);
   });
 });

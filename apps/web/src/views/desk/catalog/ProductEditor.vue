@@ -2,30 +2,32 @@
   <div class="page">
     <div class="page-head">
       <div>
-        <button class="text-btn" type="button" @click="router.push('/products')">← Products</button>
-        <h1>{{ isNew ? 'New product' : form.name || 'Untitled' }}</h1>
-        <p>Pick parameters on the left, drag to set clause order, then mark each field as standard, advanced, or off the quote.</p>
+        <button class="text-btn" type="button" @click="router.push('/products')">← 返回产品列表</button>
+        <h1>{{ isNew ? '新建结构化产品' : form.name || '未命名产品' }}</h1>
+        <p>在左侧勾选参数原子，中栏拖拽调整条款顺序并标记常用/进阶/可求解项，右侧实时预览买方询价单。</p>
       </div>
-      <div class="actions">
-        <button v-if="!isNew" class="text-btn danger" type="button" @click="remove">Delete</button>
-        <button class="solid" type="button" data-testid="save-product" @click="save">Save</button>
+      <div v-if="canManage" class="actions">
+        <button v-if="!isNew" class="text-btn danger" type="button" @click="remove">删除产品</button>
+        <button class="solid" type="button" data-testid="save-product" @click="save">保存产品</button>
       </div>
     </div>
+
     <div class="identity">
-      <label class="field"><span>Code</span><el-input v-model="form.code" data-testid="product-code" /></label>
-      <label class="field"><span>Name</span><el-input v-model="form.name" data-testid="product-name" /></label>
+      <label class="field"><span>产品代码</span><el-input v-model="form.code" :disabled="!canManage" data-testid="product-code" /></label>
+      <label class="field"><span>产品名称</span><el-input v-model="form.name" :disabled="!canManage" data-testid="product-name" /></label>
       <label class="field">
-        <span>Category</span>
-        <el-select v-model="form.category" style="width: 100%">
+        <span>产品分类</span>
+        <el-select v-model="form.category" :disabled="!canManage" style="width: 100%">
           <el-option v-for="item in CATEGORIES" :key="item" :label="item" :value="item" />
         </el-select>
       </label>
     </div>
+
     <div class="studio">
       <aside class="palette">
-        <h3>Library</h3>
-        <p class="hint">Click to add. Click again to remove.</p>
-        <input v-model="keyword" class="search" placeholder="Search parameters" />
+        <h3>参数库</h3>
+        <p class="hint">点击添加参数，再次点击移除。</p>
+        <input v-model="keyword" class="search" placeholder="搜索参数…" />
         <div v-for="(label, key) in GROUP_LABEL" :key="key">
           <template v-if="grouped(key).length">
             <div class="group-label">{{ label }}</div>
@@ -36,6 +38,7 @@
                 type="button"
                 class="atom"
                 :class="{on: form.paramIds.includes(param.id)}"
+                :disabled="!canManage"
                 @click="toggle(param.id, !form.paramIds.includes(param.id))"
               >
                 {{ param.title }}
@@ -44,9 +47,10 @@
           </template>
         </div>
       </aside>
+
       <section class="canvas">
-        <h3>Clauses</h3>
-        <p class="hint">{{ selected.length }} parameters · Standard {{ commonParams.length }} · Advanced {{ advancedParams.length }}</p>
+        <h3>条款编排</h3>
+        <p class="hint">已选 {{ selected.length }} 项 · 常用 {{ commonParams.length }} · 进阶 {{ advancedParams.length }}</p>
         <div
           v-for="(param, index) in selected"
           :key="param.id"
@@ -60,8 +64,8 @@
             class="drag-handle"
             role="button"
             tabindex="0"
-            draggable="true"
-            :aria-label="`Drag ${param.title}`"
+            :draggable="canManage"
+            :aria-label="`拖拽 ${param.title}`"
             @dragstart="onDragStart(index, $event)"
             @dragend="onDragEnd"
           >⋮⋮</span>
@@ -75,23 +79,25 @@
                 type="button"
                 class="solve-pill"
                 :class="{on: form.quote.solveFor.includes(param.id)}"
+                :disabled="!canManage"
                 @click="toggleSolve(param.id, !form.quote.solveFor.includes(param.id))"
               >
-                Solve
+                可求解
               </button>
             </div>
             <div class="role-switch">
-              <button type="button" :class="{on: roleOf(param.id) === 'common'}" @click="setRole(param.id, 'common')">Standard</button>
-              <button type="button" :class="{on: roleOf(param.id) === 'advanced'}" @click="setRole(param.id, 'advanced')">Advanced</button>
-              <button type="button" :class="{on: roleOf(param.id) === 'none'}" @click="setRole(param.id, 'none')">Off quote</button>
+              <button type="button" :disabled="!canManage" :class="{on: roleOf(param.id) === 'common'}" @click="setRole(param.id, 'common')">常用字段</button>
+              <button type="button" :disabled="!canManage" :class="{on: roleOf(param.id) === 'advanced'}" @click="setRole(param.id, 'advanced')">进阶条款</button>
+              <button type="button" :disabled="!canManage" :class="{on: roleOf(param.id) === 'none'}" @click="setRole(param.id, 'none')">不上询价单</button>
             </div>
           </div>
         </div>
-        <div v-if="!selected.length" class="empty">No parameters selected.</div>
+        <div v-if="!selected.length" class="empty">尚未选择任何参数，请从左侧参数库点击添加。</div>
       </section>
+
       <aside class="ticket" data-testid="quote-preview">
-        <h2>Quote</h2>
-        <p class="hint">A quote solves one field. The issuer returns that value.</p>
+        <h2>询价单实时预览</h2>
+        <p class="hint">买方每次询价仅勾选一个求解项，由发行商回传该值。</p>
         <div class="solve-row">
           <button
             v-for="param in solveParams"
@@ -117,7 +123,7 @@
           v-model:bool="boolPreview[param.id]"
         />
         <details v-if="advancedParams.length" class="advanced-block">
-          <summary>Advanced {{ advancedParams.length }}</summary>
+          <summary>进阶条款 ({{ advancedParams.length }})</summary>
           <QuoteField
             v-for="param in advancedParams"
             :key="param.id"
@@ -131,7 +137,7 @@
             v-model:bool="boolPreview[param.id]"
           />
         </details>
-        <div v-if="!commonParams.length && !solveParams.length" class="empty">No quote fields yet.</div>
+        <div v-if="!commonParams.length && !solveParams.length" class="empty">尚未配置询价单字段。</div>
       </aside>
     </div>
   </div>
@@ -142,12 +148,15 @@ import {computed, reactive, ref, watch} from 'vue';
 import {useRoute, useRouter} from 'vue-router';
 import {ElMessage} from 'element-plus';
 import QuoteField from '@/components/QuoteField.vue';
+import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
 import {CATEGORIES, emptyQuote, GROUP_LABEL, type ParamAtom, type ParamGroup, type ProductDef} from '@ec-desk/shared';
 
 const route = useRoute();
 const router = useRouter();
+const auth = useAuthStore();
 const catalog = useCatalog();
+const canManage = computed(() => auth.can('catalog:manage'));
 const keyword = ref('');
 const solvePick = ref('');
 const dragFrom = ref<number | null>(null);
@@ -187,6 +196,7 @@ function roleOf(id: string) {
 }
 
 function setRole(id: string, role: string | number | boolean | undefined) {
+  if (!canManage.value) return;
   form.quote.common = form.quote.common.filter((item) => item !== id);
   form.quote.advanced = form.quote.advanced.filter((item) => item !== id);
   if (role === 'common') form.quote.common.push(id);
@@ -195,6 +205,7 @@ function setRole(id: string, role: string | number | boolean | undefined) {
 }
 
 function toggleSolve(id: string, checked: boolean) {
+  if (!canManage.value) return;
   if (checked) {
     if (!form.quote.solveFor.includes(id)) form.quote.solveFor.push(id);
     if (roleOf(id) === 'none') setRole(id, 'common');
@@ -212,6 +223,7 @@ function grouped(group: ParamGroup) {
 }
 
 function toggle(id: string, checked: boolean | string | number) {
+  if (!canManage.value) return;
   if (checked) {
     if (!form.paramIds.includes(id)) form.paramIds.push(id);
   } else {
@@ -221,6 +233,7 @@ function toggle(id: string, checked: boolean | string | number) {
 }
 
 function onDragStart(index: number, event: DragEvent) {
+  if (!canManage.value) return;
   dragFrom.value = index;
   event.dataTransfer?.setData('text/plain', String(index));
   if (event.dataTransfer) event.dataTransfer.effectAllowed = 'move';
@@ -252,19 +265,19 @@ function labelOf(param: ParamAtom) {
 }
 
 function placeholderOf(param: ParamAtom) {
-  if (param.id === solvePick.value) return 'Issuer to reply';
-  if (param.valueType === 'array') return 'Separate underlyings with commas';
+  if (param.id === solvePick.value) return '待发行商报价';
+  if (param.valueType === 'array') return '多个标的用逗号分隔';
   return '';
 }
 
 function hintOf(param: ParamAtom) {
-  if (param.key === 'ki') return 'Required when KI Type is AKI or EKI.';
-  if (param.key === 'leverage') return 'Omit when Normal / Leveraged is Normal.';
-  if (param.key === 'upperBarrier') return 'For Bullish and TwinWin.';
-  if (param.key === 'lowerBarrier') return 'For Bearish and TwinWin.';
-  if (param.key === 'floorCoupon') return 'When Minimum Return is Yes.';
-  if (param.key === 'fixedRatePA') return 'When Rate Condition is Fixed Rate.';
-  if (param.key === 'spreadPA') return 'For floating rates. Omit on a fixed rate.';
+  if (param.key === 'ki') return '当 KI Type 为 AKI 或 EKI 时必填';
+  if (param.key === 'leverage') return '仅杠杆结构填写';
+  if (param.key === 'upperBarrier') return '适用于 Bullish / TwinWin';
+  if (param.key === 'lowerBarrier') return '适用于 Bearish / TwinWin';
+  if (param.key === 'floorCoupon') return '当保底票息为 Yes 时填写';
+  if (param.key === 'fixedRatePA') return '适用于固定利率结构';
+  if (param.key === 'spreadPA') return '适用于浮动利率结构';
   return '';
 }
 
@@ -295,29 +308,30 @@ function load() {
 
 async function save() {
   if (!form.code.trim() || !form.name.trim()) {
-    ElMessage.error('Code and name are required');
+    ElMessage.error('产品代码和名称为必填项');
     return;
   }
   if (!form.paramIds.length) {
-    ElMessage.error('Select at least one parameter');
+    ElMessage.error('请至少选择一个参数');
     return;
   }
   if (!form.id) form.id = `custom-prod-${Date.now()}`;
   try {
     await catalog.saveProduct(JSON.parse(JSON.stringify(form)));
-    ElMessage.success('Saved');
+    ElMessage.success('产品定义已保存');
     router.push(`/products/${form.id}`);
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : 'Save failed');
+    ElMessage.error(error instanceof Error ? error.message : '保存失败');
   }
 }
 
 async function remove() {
   try {
     await catalog.removeProduct(form.id);
+    ElMessage.success('产品已删除');
     router.push('/products');
   } catch (error) {
-    ElMessage.error(error instanceof Error ? error.message : 'Remove failed');
+    ElMessage.error(error instanceof Error ? error.message : '删除失败');
   }
 }
 

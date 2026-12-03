@@ -49,6 +49,9 @@ export class AuthService {
     });
     if (!row) return null;
     const org = await this.prisma.organization.findUnique({where: {id: row.orgId}});
+    const linkedClient = row.linkedEndClientId
+      ? await this.prisma.endClient.findUnique({where: {id: row.linkedEndClientId}})
+      : null;
     return {
       id: row.id,
       email: row.email,
@@ -62,6 +65,8 @@ export class AuthService {
       canViewInternalPrice: row.role.canViewInternalPrice,
       dataScope: row.dataScope as DataScope,
       coveredOrgIds: Array.isArray(row.coveredOrgIds) ? (row.coveredOrgIds as string[]) : [],
+      linkedEndClientId: row.linkedEndClientId ?? undefined,
+      linkedEndClientName: linkedClient?.name ?? undefined,
       mustChangePassword: row.mustChangePassword,
       totpEnabled: row.totpEnabled,
       status: row.status as AuthUser['status'],
@@ -348,7 +353,7 @@ export class AuthService {
     });
     return {
       secret,
-      otpauthUrl: buildOtpAuthUri(user.email, secret, 'EasyConnect'),
+      otpauthUrl: buildOtpAuthUri(user.email, secret, 'S&P'),
     };
   }
 

@@ -113,6 +113,13 @@ tr:last-child td { border-bottom: 0; }
         <li>无法报价、报价过期、下单前再确认，都是这门生意的正常步骤。</li>
         <li>日常主业是 FCN（含递减敲出）、ELN、AQ / DQ。Phoenix 是单笔主业。其余产品先别按这套询价的密度来写。</li>
       </ul>
+
+      <h2>对客报价分享、大数据量列表与自定义导出</h2>
+      <ul>
+        <li><strong>报价图片分享</strong>：买方投顾或分销人员可将已释放的 1 条或多条对客报价生成高分辨率金融报价单图片（PNG）发送给客户，支持隐藏发行商名称（匿名报价）与隐藏客户名；图片中<strong>强制仅输出对客价</strong>，绝不包含内部裸价与 UF。</li>
+        <li><strong>大数据量分页与检索</strong>：随着询价与成交笔数增长，工作台默认采用高密度表格视图并支持服务端分页、按单号/标的/客户/状态/日期多维筛选及卡片视图切换，买方新建询价以抽屉唤起以释放列表视野。</li>
+        <li><strong>自定义模板导出（Excel / CSV）</strong>：支持按角色权限自定义勾选导出字段、鼠标拖拽调整列顺序与自定义表头，并将模板保存为个人模板或机构共享模板（持久化入库）；服务端强制按三边隔离校验字段，严禁买方导出内部裸价/UF/返佣、严禁发行商导出客户与 Best Execution 信息。</li>
+      </ul>
     </article></main>
   </div>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>

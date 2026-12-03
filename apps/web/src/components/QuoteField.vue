@@ -1,5 +1,14 @@
 <template>
-  <label class="ticket-field" :class="{solved: disabled}">
+  <div v-if="param.key === 'underlying'" class="ticket-field" :class="{solved: disabled}">
+    <span class="ticket-label">
+      {{ label }}
+      <i v-if="required && !disabled">Required</i>
+      <i v-if="disabled" class="solve-mark">Issuer</i>
+    </span>
+    <UnderlyingStockPicker v-model="value" :disabled="disabled" />
+    <small v-if="hint">{{ hint }}</small>
+  </div>
+  <label v-else class="ticket-field" :class="{solved: disabled}">
     <span class="ticket-label">
       {{ label }}
       <i v-if="required && !disabled">Required</i>
@@ -24,6 +33,7 @@
 
 <script setup lang="ts">
 import type {ParamAtom} from '@ec-desk/shared';
+import UnderlyingStockPicker from './UnderlyingStockPicker.vue';
 
 defineProps<{
   param: ParamAtom;

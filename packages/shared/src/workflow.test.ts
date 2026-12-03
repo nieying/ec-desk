@@ -1,9 +1,17 @@
 import {describe, expect, it} from 'vitest';
 import {
+  SIM_CUSTODIAN_ORGS,
+  SIM_ISSUER_ORGS,
+  orgShortLabel,
+  resolveOrgShortLabel,
+} from './legacyCounterparties';
+import {simulateNextObservation} from './lifecycleEngine';
+import {
   applyIssuerLastLook,
   applyOrderApproval,
   calcListingProgress,
   calcOrderRevenue,
+  calcPhysicalSharesNotional,
   canBuyerOrderRfq,
   computeClientPrice,
   computeGrossMargin,
@@ -11,15 +19,20 @@ import {
   createMarketplaceListing,
   delistMarketplaceListing,
   evaluateParamState,
+  getAvailableOrderTypesForUnderlyings,
+  getBestReleasedQuoteId,
   isDelistNoteVisibleToBuyer,
   placeJoinOrderOnListing,
   projectOrderForSession,
   projectPositionForSession,
   projectRfqForSession,
+  resolveOrderQuantityMode,
   respondToReprice,
   reviewJoinOrderOnListing,
-  simulateNextObservation,
+  simulateIssuerNakedQuote,
   updateListingDenomination,
+  validateOrderBooking,
+  validateOrgContractInput,
 } from './workflow';
 import type {
   ActiveSession,
@@ -221,6 +234,70 @@ describe('三边权限与价格硬隔离', () => {
       reason: '敲出结算周期为 No 时不允许直接下单',
     });
     expect(canBuyerOrderRfq(makeRfq()).allowed).toBe(true);
+  });
+
+  it('支持多条已释放报价同时展示给买方，识别最优价并校验指定 quoteId 下单', () => {
+    const multiRfq = makeRfq({
+      issuerQuotes: [
+        {
+          id: 'iq-jpm',
+          issuerOrgId: 'org-jpm',
+          issuerName: 'J.P. Morgan',
+          status: 'released',
+          nakedValue: 14.5,
+          uf: 1.0,
+          grossMargin: 1.0,
+          clientPrice: 12.5,
+          validUntil: '18:00',
+          updatedAt: '10:00',
+        },
+        {
+          id: 'iq-gs',
+          issuerOrgId: 'org-gs',
+          issuerName: 'Goldman Sachs',
+          status: 'released',
+          nakedValue: 15.2,
+          uf: 1.0,
+          grossMargin: 1.0,
+          clientPrice: 13.2,
+          validUntil: '18:00',
+          updatedAt: '10:01',
+        },
+        {
+          id: 'iq-ubs',
+          issuerOrgId: 'org-ubs',
+          issuerName: 'UBS',
+          status: 'quoted',
+          nakedValue: 16.0,
+          updatedAt: '10:02',
+        },
+      ],
+    });
+    const buyerView = projectRfqForSession(multiRfq, buyerSession)!;
+    // 买方同时看到 JPM 和 GS 两家已释放对客价，看不到未释放的 UBS，也不含裸价/UF
+    expect(buyerView.issuerQuotes.map((q) => q.id)).toEqual(['iq-jpm', 'iq-gs']);
+    expect(buyerView.issuerQuotes.every((q) => q.nakedValue === undefined && q.uf === undefined)).toBe(true);
+    // 票息类求解项越高越好 -> GS 13.2% 最优
+    expect(getBestReleasedQuoteId(buyerView)).toBe('iq-gs');
+    // 票面价越低越好
+    const notePriceRfq = makeRfq({
+      solveKey: 'notePrice',
+      issuerQuotes: [
+        {id: 'q1', issuerOrgId: 'org-jpm', issuerName: 'JPM', status: 'released', clientPrice: 99.1, updatedAt: '10:00'},
+        {id: 'q2', issuerOrgId: 'org-gs', issuerName: 'GS', status: 'released', clientPrice: 98.6, updatedAt: '10:00'},
+      ],
+    });
+    expect(getBestReleasedQuoteId(notePriceRfq)).toBe('q2');
+
+    // 指定 quoteId 下单校验：已释放允许，未释放拒绝
+    expect(canBuyerOrderRfq(multiRfq, 'iq-gs').allowed).toBe(true);
+    expect(canBuyerOrderRfq(multiRfq, 'iq-ubs').allowed).toBe(false);
+
+    // 模拟发行商裸价能产出各行差异化合理价格
+    const jpmSim = simulateIssuerNakedQuote('couponPA', {tenor: '6', strike: '80', kiType: 'AKI'}, 'org-jpm');
+    const gsSim = simulateIssuerNakedQuote('couponPA', {tenor: '6', strike: '80', kiType: 'AKI'}, 'org-gs');
+    expect(jpmSim).toBeGreaterThan(5);
+    expect(gsSim).not.toBe(jpmSim);
   });
 
   it('订单与存续按三边与计算代理人规则隔离', () => {
@@ -674,5 +751,336 @@ describe('订单审批与 Last Look 及存续推演', () => {
     aq = simulateNextObservation(aq, 106, '2027-01-02');
     expect(aq.status).toBe('knocked_out');
     expect(aq.events[1].sharesCount).toBe(2000);
+  });
+});
+
+describe('下单币种、按标的股票市场适配下单方式与实物接股数量引擎', () => {
+  it('按股票市场精确过滤可用下单方式（美股全量、港股禁用 APOC、A股禁用开盘与 APOC、跨市场取交集）', () => {
+    const us = getAvailableOrderTypesForUnderlyings('NVDA.US, AAPL.US');
+    expect(us.markets).toEqual(['US']);
+    expect(us.options.every((o) => o.supported)).toBe(true);
+
+    const hk = getAvailableOrderTypesForUnderlyings('0700.HK');
+    expect(hk.markets).toEqual(['HK']);
+    expect(hk.options.find((o) => o.value === 'APOC')?.supported).toBe(false);
+    expect(hk.options.find((o) => o.value === 'MARKET_CLOSE')?.supported).toBe(true);
+
+    const cn = getAvailableOrderTypesForUnderlyings('600519.SS');
+    expect(cn.options.find((o) => o.value === 'MARKET_OPEN')?.supported).toBe(false);
+    expect(cn.options.find((o) => o.value === 'VWAP')?.supported).toBe(true);
+
+    const mixed = getAvailableOrderTypesForUnderlyings('NVDA.US, 0700.HK');
+    expect(mixed.markets).toEqual(['US', 'HK']);
+    expect(mixed.options.find((o) => o.value === 'APOC')?.supported).toBe(false);
+    expect(mixed.options.find((o) => o.value === 'MARKET_OPEN')?.supported).toBe(true);
+  });
+
+  it('AQ / DQ / VAN 实物交割切为接股数量并按行业公式测算参考与最大名义本金', () => {
+    expect(resolveOrderQuantityMode('AQ', 'Physical')).toBe('shares_per_day');
+    expect(resolveOrderQuantityMode('DQ', 'Physical')).toBe('shares_per_day');
+    expect(resolveOrderQuantityMode('AQ', 'Cash')).toBe('notional');
+    expect(resolveOrderQuantityMode('VAN', 'Physical')).toBe('total_shares');
+    expect(resolveOrderQuantityMode('VAN', 'Cash')).toBe('notional');
+    expect(resolveOrderQuantityMode('FCN')).toBe('notional');
+
+    // AQ 实物交割：500 股/日，235 天，现货 400 HKD，执行价 85%，杠杆 200%
+    const aqCalc = calcPhysicalSharesNotional({
+      productCode: 'AQ',
+      sharesPerDay: 500,
+      referenceSpotPrice: 400,
+      strikePct: 85,
+      totalDays: 235,
+      normalLeveraged: 'Leveraged',
+      leveragePct: 200,
+    });
+    expect(aqCalc.indicativeNotional).toBe(47_000_000);
+    expect(aqCalc.maxNotional).toBe(79_900_000);
+
+    // VAN 实物交割：2,000 股，现货 150 USD，执行价 90%
+    const vanCalc = calcPhysicalSharesNotional({
+      productCode: 'VAN',
+      totalShares: 2000,
+      referenceSpotPrice: 150,
+      strikePct: 90,
+    });
+    expect(vanCalc.indicativeNotional).toBe(270_000);
+  });
+
+  it('validateOrderBooking 拦截不支持的币种/市场方式、缺失限价、非整数接股及面额不整除', () => {
+    // 港股选 APOC 拦截
+    const badMarketType = validateOrderBooking({
+      productCode: 'AQ',
+      underlying: '0700.HK',
+      currency: 'HKD',
+      orderType: 'APOC',
+      settlementType: 'Physical',
+      sharesPerDay: 500,
+    });
+    expect(badMarketType.valid).toBe(false);
+
+    // 限价单未填限价拦截
+    const missingLimit = validateOrderBooking({
+      productCode: 'FCN',
+      underlying: 'NVDA.US, AAPL.US',
+      currency: 'USD',
+      orderType: 'LIMIT_PRICE',
+      limitUnderlying: 'NVDA.US',
+      notional: 500_000,
+    });
+    expect(missingLimit.valid).toBe(false);
+
+    // 限价单正常通过并带出标的币种
+    const okLimit = validateOrderBooking({
+      productCode: 'AQ',
+      underlying: '0700.HK',
+      currency: 'HKD',
+      orderType: 'LIMIT_PRICE',
+      limitUnderlying: '0700.HK',
+      limitPrice: 410,
+      settlementType: 'Physical',
+      sharesPerDay: 500,
+      referenceSpotPrice: 415,
+      terms: {strike: '88', totalDays: '200', normalLeveraged: 'Leveraged', leverage: '200'},
+    });
+    expect(okLimit.valid).toBe(true);
+    expect(okLimit.limitCurrency).toBe('HKD');
+    expect(okLimit.sharesPerDay).toBe(500);
+    expect(okLimit.indicativeNotional).toBe(41_500_000);
+
+    // 非整数每日接股数拦截
+    const decimalShares = validateOrderBooking({
+      productCode: 'AQ',
+      underlying: '0700.HK',
+      currency: 'HKD',
+      orderType: 'MARKET_CLOSE',
+      settlementType: 'Physical',
+      sharesPerDay: 12.5,
+    });
+    expect(decimalShares.valid).toBe(false);
+
+    // 票据面额整除校验
+    const badDenom = validateOrderBooking({
+      productCode: 'FCN',
+      underlying: 'NVDA.US',
+      currency: 'USD',
+      orderType: 'MARKET_CLOSE',
+      notional: 550_000,
+      denomination: 100_000,
+    });
+    expect(badDenom.valid).toBe(false);
+
+    // VAN 现金交割走名义本金 + 下单币种
+    const vanCash = validateOrderBooking({
+      productCode: 'VAN',
+      underlying: 'NVDA.US',
+      currency: 'EUR',
+      orderType: 'VWAP',
+      settlementType: 'Cash',
+      notional: 300_000,
+    });
+    expect(vanCash.valid).toBe(true);
+    expect(vanCash.quantityMode).toBe('notional');
+    expect(vanCash.finalNotional).toBe(300_000);
+  });
+});
+
+describe('SaaS 机构合约配置校验', () => {
+  const buyerOrg = {
+    id: 'org-eam-1',
+    name: 'Helvetia EAM',
+    roleType: 'buyer' as const,
+    allowedProducts: ['FCN', 'ELN', 'AQ'],
+    allowedIssuers: ['org-jpm', 'org-ubs'],
+  };
+
+  it('合法的机构 × 发行商单家合约可通过校验，支持缺省自动命名与询价/下单权限控制', () => {
+    const res = validateOrgContractInput(
+      {
+        mode: 'platform',
+        issuerOrgId: 'org-jpm',
+        productCodes: ['FCN', 'AQ'],
+        custodianOrgIds: ['cus-ubs'],
+        defaultUfBps: 75.4,
+        allowQuote: true,
+        allowOrder: false,
+        channelAccount: '  EC-JPM-01  ',
+        lastLookEnabled: true,
+        effectiveDate: '2026-12-01',
+      },
+      buyerOrg,
+      ['org-jpm', 'org-gs', 'org-ubs'],
+      ['FCN', 'ELN', 'AQ', 'VAN'],
+      'JPM',
+    );
+    expect(res.name).toBe('JPM · 平台分销');
+    expect(res.issuerOrgId).toBe('org-jpm');
+    expect(res.issuerOrgIds).toEqual(['org-jpm']);
+    expect(res.productCodes).toEqual(['FCN', 'AQ']);
+    expect(res.defaultUfBps).toBe(75);
+    expect(res.allowQuote).toBe(true);
+    expect(res.allowOrder).toBe(false);
+    expect(res.channelAccount).toBe('EC-JPM-01');
+    expect(res.status).toBe('active');
+  });
+
+  it('拦截单条合约绑定多家发行商、越权开启平台未授权产品、以及生效中同时关闭询价与下单', () => {
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '越权产品合约',
+          mode: 'own',
+          issuerOrgId: 'org-jpm',
+          productCodes: ['FCN', 'VAN'],
+          defaultUfBps: 50,
+          lastLookEnabled: false,
+          effectiveDate: '2026-12-01',
+        },
+        buyerOrg,
+        ['org-jpm', 'org-gs', 'org-ubs'],
+        ['FCN', 'ELN', 'AQ', 'VAN'],
+      ),
+    ).toThrow('不可越权开启平台未授权的产品');
+
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '错误打包多家发行商',
+          mode: 'platform',
+          issuerOrgIds: ['org-jpm', 'org-gs'],
+          productCodes: ['FCN'],
+          defaultUfBps: 50,
+          lastLookEnabled: true,
+          effectiveDate: '2026-12-01',
+        },
+        buyerOrg,
+        ['org-jpm', 'org-gs', 'org-ubs'],
+        ['FCN', 'ELN', 'AQ', 'VAN'],
+      ),
+    ).toThrow('每条合约对应单一发行商');
+
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '无任何权限的生效合约',
+          mode: 'own',
+          issuerOrgId: 'org-jpm',
+          productCodes: ['FCN'],
+          defaultUfBps: 50,
+          allowQuote: false,
+          allowOrder: false,
+          lastLookEnabled: false,
+          effectiveDate: '2026-12-01',
+        },
+        buyerOrg,
+        ['org-jpm'],
+        ['FCN'],
+      ),
+    ).toThrow('至少开启「允许询价」或「允许下单」之一');
+  });
+
+  it('拦截非买方机构、空发行商、异常价差与非法生效日期', () => {
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '测试',
+          mode: 'platform',
+          issuerOrgId: 'org-jpm',
+          productCodes: ['FCN'],
+          defaultUfBps: 50,
+          lastLookEnabled: true,
+          effectiveDate: '2026-12-01',
+        },
+        {id: 'org-jpm', name: 'JPM', roleType: 'issuer'},
+        ['org-jpm'],
+        ['FCN'],
+      ),
+    ).toThrow('仅买方机构');
+
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '超限价差',
+          mode: 'platform',
+          issuerOrgId: 'org-jpm',
+          productCodes: ['FCN'],
+          defaultUfBps: 800,
+          lastLookEnabled: true,
+          effectiveDate: '2026-12-01',
+        },
+        buyerOrg,
+        ['org-jpm', 'org-ubs'],
+        ['FCN', 'ELN', 'AQ'],
+      ),
+    ).toThrow('0 ~ 500 bps');
+
+    expect(() =>
+      validateOrgContractInput(
+        {
+          name: '非法日期',
+          mode: 'platform',
+          issuerOrgId: 'org-jpm',
+          productCodes: ['FCN'],
+          defaultUfBps: 50,
+          lastLookEnabled: true,
+          effectiveDate: '2026/12/01',
+        },
+        buyerOrg,
+        ['org-jpm', 'org-ubs'],
+        ['FCN', 'ELN', 'AQ'],
+      ),
+    ).toThrow('YYYY-MM-DD');
+  });
+
+  it('机构自有直签合约 (mode=own) 允许按单家发行商自主配置任意活跃发行商', () => {
+    const res = validateOrgContractInput(
+      {
+        mode: 'own',
+        issuerOrgId: 'org-sim-iss-1',
+        productCodes: ['FCN', 'ELN'],
+        defaultUfBps: 35,
+        channelAccount: 'JEFF-BNP-FIX',
+        allowQuote: true,
+        allowOrder: true,
+        lastLookEnabled: false,
+        effectiveDate: '2026-12-01',
+      },
+      buyerOrg,
+      ['org-jpm', 'org-ubs', 'org-sim-iss-1', 'org-sim-iss-20'],
+      ['FCN', 'ELN', 'AQ'],
+      'BNP',
+    );
+    expect(res.mode).toBe('own');
+    expect(res.name).toBe('BNP · 自有直签');
+    expect(res.issuerOrgId).toBe('org-sim-iss-1');
+    expect(res.issuerOrgIds).toEqual(['org-sim-iss-1']);
+    expect(res.channelAccount).toBe('JEFF-BNP-FIX');
+    expect(res.defaultUfBps).toBe(35);
+  });
+});
+
+describe('SIM 发行商/托管行主数据与简称解析', () => {
+  it('包含 SIM 全量启用发行商与托管行且均具备简称 shortCode', () => {
+    expect(SIM_ISSUER_ORGS.length).toBeGreaterThanOrEqual(30);
+    expect(SIM_CUSTODIAN_ORGS.length).toBeGreaterThanOrEqual(30);
+    for (const iss of SIM_ISSUER_ORGS) {
+      expect(iss.roleType).toBe('issuer');
+      expect(iss.shortCode && iss.shortCode.trim().length > 0).toBe(true);
+    }
+    for (const cus of SIM_CUSTODIAN_ORGS) {
+      expect(cus.roleType).toBe('custodian');
+      expect(cus.shortCode && cus.shortCode.trim().length > 0).toBe(true);
+    }
+  });
+
+  it('orgShortLabel 与 resolveOrgShortLabel 优先展示简称并支持动态覆盖回退', () => {
+    const bnp = SIM_ISSUER_ORGS.find((o) => o.shortCode === 'BNP');
+    const jb = SIM_CUSTODIAN_ORGS.find((o) => o.id === 'cus-jb');
+    expect(bnp).toBeDefined();
+    expect(jb).toBeDefined();
+    expect(orgShortLabel(bnp)).toBe('BNP');
+    expect(orgShortLabel(jb)).toBe('JB SG');
+    expect(resolveOrgShortLabel(SIM_ISSUER_ORGS, bnp!.id, 'BNP Paribas')).toBe('BNP');
+    expect(resolveOrgShortLabel(SIM_ISSUER_ORGS, 'unknown-id', 'Fallback Bank')).toBe('Fallback Bank');
+    expect(orgShortLabel({name: 'No ShortCode Org'})).toBe('No ShortCode Org');
   });
 });

@@ -14,7 +14,9 @@ export class MarketplaceController {
     @SessionCtx() session: AuthenticatedSession,
     @Body()
     body: {
-      rfqId: string;
+      rfqId?: string;
+      orderId?: string;
+      quoteId?: string;
       denomination: number;
       minSize: number;
       maxSize: number;
@@ -22,7 +24,10 @@ export class MarketplaceController {
       clientNotePrice: number;
     },
   ) {
-    return this.marketplace.createListingFromRfq(session, body.rfqId, body);
+    if (body.orderId) {
+      return this.marketplace.createListingFromOrder(session, body.orderId, body);
+    }
+    return this.marketplace.createListingFromRfq(session, body.rfqId || '', body);
   }
 
   @Post(':id/join')

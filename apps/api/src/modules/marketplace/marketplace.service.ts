@@ -5,6 +5,7 @@ import {
   createMarketplaceListing,
   delistMarketplaceListing,
   type DelistReason,
+  orgShortLabel,
   placeJoinOrderOnListing,
   reviewJoinOrderOnListing,
   round2,
@@ -21,7 +22,7 @@ export class MarketplaceService {
   async createListingFromRfq(
     session: ActiveSession,
     rfqId: string,
-    config: {denomination: number; minSize: number; maxSize: number; deadline: string; clientNotePrice: number},
+    config: {quoteId?: string; denomination: number; minSize: number; maxSize: number; deadline: string; clientNotePrice: number},
   ) {
     requireSide(session, 'buyer', 'desk');
     const rfqRow = await this.prisma.rfqRequest.findUnique({
@@ -33,7 +34,11 @@ export class MarketplaceService {
       throw new ForbiddenException('无权操作其他机构询价');
     }
     const rfq = mapRfq(rfqRow);
-    const iq = rfq.issuerQuotes.find((q) => q.id === rfq.releasedQuoteId) ?? rfq.issuerQuotes[0];
+    const iq =
+      (config.quoteId ? rfq.issuerQuotes.find((q) => q.id === config.quoteId && q.status === 'released') : undefined) ??
+      rfq.issuerQuotes.find((q) => q.id === rfq.releasedQuoteId) ??
+      rfq.issuerQuotes.find((q) => q.status === 'released') ??
+      rfq.issuerQuotes[0];
     if (!iq) throw new BadRequestException('询价单需先有已选发行商报价');
 
     const existingRows = await this.prisma.marketplaceListing.findMany({include: {joins: true}});
@@ -43,7 +48,7 @@ export class MarketplaceService {
       code: `MKT-2612-${String(existing.length + 1).padStart(2, '0')}`,
       sourceType: 'rfq',
       sourceId: rfq.id,
-      initiatorName: session.side === 'buyer' ? rfq.buyerOrgName : 'EasyConnect 分销台',
+      initiatorName: session.side === 'buyer' ? rfq.buyerOrgName : 'S&P 分销台',
       productCode: rfq.productCode,
       productName: rfq.productName,
       underlying: rfq.terms.underlying || 'NVDA',
@@ -56,6 +61,70 @@ export class MarketplaceService {
       maxSize: config.maxSize,
       deadline: config.deadline,
       terms: {...rfq.terms},
+      existingListings: existing,
+      createdAt: nowLabel(),
+    });
+
+    const created = await this.prisma.marketplaceListing.create({
+      data: {
+        id: listing.id,
+        code: listing.code,
+        sourceType: listing.sourceType,
+        sourceId: listing.sourceId,
+        initiatorName: listing.initiatorName,
+        productCode: listing.productCode,
+        productName: listing.productName,
+        underlying: listing.underlying,
+        currency: listing.currency,
+        issuerOrgId: listing.issuerOrgId,
+        issuerName: listing.issuerName,
+        clientNotePrice: listing.clientNotePrice,
+        denomination: listing.denomination,
+        minSize: listing.minSize,
+        maxSize: listing.maxSize,
+        deadline: listing.deadline,
+        terms: listing.terms as unknown as object,
+        status: listing.status,
+        createdAt: listing.createdAt,
+      },
+      include: {joins: true},
+    });
+    return mapListing(created);
+  }
+
+  async createListingFromOrder(
+    session: ActiveSession,
+    orderId: string,
+    config: {denomination: number; minSize: number; maxSize: number; deadline: string; clientNotePrice: number},
+  ) {
+    requireSide(session, 'buyer', 'desk');
+    const ordRow = await this.prisma.tradeOrder.findUnique({where: {id: orderId}});
+    if (!ordRow) throw new NotFoundException('订单不存在');
+    if (session.side === 'buyer' && ordRow.buyerOrgId !== session.buyerOrgId) {
+      throw new ForbiddenException('无权操作其他机构订单');
+    }
+
+    const existingRows = await this.prisma.marketplaceListing.findMany({include: {joins: true}});
+    const existing = existingRows.map((r) => mapListing(r));
+    const terms = (ordRow.terms as Record<string, string>) || {};
+    const listing = createMarketplaceListing({
+      id: `lst-${Date.now()}`,
+      code: `MKT-2612-${String(existing.length + 1).padStart(2, '0')}`,
+      sourceType: 'order',
+      sourceId: ordRow.id,
+      initiatorName: session.side === 'buyer' ? ordRow.buyerOrgName : 'S&P 分销台',
+      productCode: ordRow.productCode,
+      productName: ordRow.productName,
+      underlying: terms.underlying || 'NVDA.US',
+      currency: ordRow.currency,
+      issuerOrgId: ordRow.issuerOrgId,
+      issuerName: ordRow.issuerName,
+      clientNotePrice: config.clientNotePrice || Number(terms.notePrice || 99),
+      denomination: config.denomination,
+      minSize: config.minSize,
+      maxSize: config.maxSize,
+      deadline: config.deadline,
+      terms: {...terms},
       existingListings: existing,
       createdAt: nowLabel(),
     });
@@ -171,6 +240,8 @@ export class MarketplaceService {
         const custodian =
           (client ? await tx.organization.findUnique({where: {id: client.custodianOrgId}}) : null) ??
           (await tx.organization.findFirst({where: {roleType: 'custodian'}}));
+        const issuerOrg = await tx.organization.findUnique({where: {id: row.issuerOrgId}});
+        const listingTerms = (row.terms && typeof row.terms === 'object' ? row.terms : {}) as Record<string, string>;
 
         const count = await tx.tradeOrder.count();
         const ord = await tx.tradeOrder.create({
@@ -184,13 +255,16 @@ export class MarketplaceService {
             endClientId: client?.id ?? '',
             endClientName: aj.endClientName || client?.name || '待指定',
             custodianOrgId: custodian?.id ?? '',
-            custodianName: custodian?.name ?? '默认托管行',
+            custodianName: orgShortLabel(custodian, '默认托管行'),
             issuerOrgId: row.issuerOrgId,
-            issuerName: row.issuerName,
+            issuerName: orgShortLabel(issuerOrg, row.issuerName),
             productCode: row.productCode,
             productName: row.productName,
             currency: row.currency,
             notional: aj.amount,
+            orderType: 'MARKET_PRICE',
+            quantityMode: 'notional',
+            denomination: row.denomination,
             solveKey: 'notePrice',
             clientPrice: aj.lockedNotePrice,
             nakedPrice: round2(aj.lockedNotePrice - 1.2),
@@ -198,7 +272,13 @@ export class MarketplaceService {
             grossMargin: 1.2,
             ibOrgId: client?.ibOrgId ?? null,
             ibRebateBps: client?.ibRebateBps ?? 0,
-            terms: {...(row.terms as object), underlying: row.underlying},
+            terms: {
+              ...listingTerms,
+              underlying: row.underlying,
+              currency: row.currency,
+              denomination: String(row.denomination),
+              notePrice: String(aj.lockedNotePrice),
+            },
             approvalRequired: false,
             status: 'confirmed',
             createdAt: nowLabel(),

@@ -13,8 +13,12 @@ export class RfqController {
     @SessionCtx() session: AuthenticatedSession,
     @Body()
     body: {
-      endClientId: string;
-      discloseEndClient: boolean;
+      endClientId?: string;
+      discloseEndClient?: boolean;
+      contractId?: string;
+      contractIds?: string[];
+      /** 默认 true：模拟 FIX/API 自动直连发行商并按合约 UF 实时回价；传 false 时仅提交待人工拆发 */
+      autoQuote?: boolean;
       productId: string;
       productCode: string;
       productName: string;
@@ -47,6 +51,7 @@ export class RfqController {
     @Body()
     body: {
       issuerOrgId: string;
+      quoteId?: string;
       action: 'quote' | 'reject';
       nakedValue?: number;
       validUntil?: string;
@@ -58,8 +63,13 @@ export class RfqController {
       id,
       body.issuerOrgId,
       body.action === 'reject'
-        ? {action: 'reject', reason: body.reason || '无法报价'}
-        : {action: 'quote', nakedValue: body.nakedValue ?? 0, validUntil: body.validUntil || '18:00'},
+        ? {action: 'reject', reason: body.reason || '无法报价', quoteId: body.quoteId}
+        : {
+            action: 'quote',
+            nakedValue: body.nakedValue ?? 0,
+            validUntil: body.validUntil || '18:00',
+            quoteId: body.quoteId,
+          },
     );
   }
 
@@ -71,6 +81,22 @@ export class RfqController {
     @Body() body: {quoteId: string; ufPercent: number},
   ) {
     return this.rfq.releaseQuoteToBuyer(session, id, body.quoteId, body.ufPercent);
+  }
+
+  @Post('rfqs/:id/unrelease')
+  @RequirePermissions('rfq:release')
+  unreleaseRfq(
+    @SessionCtx() session: AuthenticatedSession,
+    @Param('id') id: string,
+    @Body() body: {quoteId: string},
+  ) {
+    return this.rfq.unreleaseQuote(session, id, body.quoteId);
+  }
+
+  @Post('rfqs/:id/simulate-quotes')
+  @RequirePermissions('rfq:reply')
+  simulateQuotes(@SessionCtx() session: AuthenticatedSession, @Param('id') id: string) {
+    return this.rfq.simulateIssuerQuotes(session, id);
   }
 
   @Post('rfqs/:id/reask')
