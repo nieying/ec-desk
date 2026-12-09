@@ -1,7 +1,10 @@
 import {defineStore} from 'pinia';
-import {api} from '@/api/client';
+import {api, getAccessToken, type WorkspaceSummary} from '@/api/client';
 import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
+import {useLifecycleDomainStore} from '@/stores/domains/lifecycleDomain';
+import {useOrderDomainStore} from '@/stores/domains/orderDomain';
+import {useRfqDomainStore} from '@/stores/domains/rfqDomain';
 import {
   type ActiveSession,
   type BatchOrgContractInput,
@@ -32,7 +35,12 @@ interface BackendStatus {
   redis: string;
   loading: boolean;
   error?: string;
+  /** 与 API EC_DEMO_FEATURES 对齐：重置库 / 模拟报价等 */
+  demoFeatures: boolean;
 }
+
+type WorkspaceDomain = 'rfq' | 'order' | 'position';
+const WORKSPACE_DOMAINS: WorkspaceDomain[] = ['rfq', 'order', 'position'];
 
 interface SaasState {
   backend: BackendStatus;
@@ -44,11 +52,30 @@ interface SaasState {
   listings: MarketplaceListing[];
   orders: TradeOrder[];
   positions: LifecyclePosition[];
+  /** 导航角标 / 待办计数（轻量，不依赖全量列表） */
+  workspaceSummary: WorkspaceSummary | null;
+  workspaceRevision: Record<WorkspaceDomain, number>;
 }
+
+const LIST_CACHE_PAGE_SIZE = 200;
+
+let liveEventsSource: EventSource | null = null;
+let liveEventsReconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let liveEventsConnecting = false;
+let workspaceEpoch = 0;
+const cacheRequest = {rfq: 0, order: 0, position: 0};
+let summaryRequest = 0;
+let bootstrapPromise: Promise<void> | null = null;
 
 export const useSaasStore = defineStore('saas', {
   state: (): SaasState => ({
-    backend: {connected: false, db: 'postgresql', redis: 'connecting', loading: false},
+    backend: {
+      connected: false,
+      db: 'postgresql',
+      redis: 'connecting',
+      loading: false,
+      demoFeatures: import.meta.env.DEV,
+    },
     orgs: [],
     contracts: [],
     endClients: [],
@@ -57,6 +84,8 @@ export const useSaasStore = defineStore('saas', {
     listings: [],
     orders: [],
     positions: [],
+    workspaceSummary: null,
+    workspaceRevision: {rfq: 0, order: 0, position: 0},
   }),
   getters: {
     /** 由真实登录用户派生的只读会话上下文（不再支持前端伪造切视角） */
@@ -106,7 +135,18 @@ export const useSaasStore = defineStore('saas', {
       state.orgs.find((o) => o.id === orgId)?.name || fallbackName || '',
   },
   actions: {
+    syncDomainStores() {
+      useRfqDomainStore().replaceRfqs(this.rfqs);
+      useRfqDomainStore().replaceDailyQuotes(this.dailyQuotes);
+      useRfqDomainStore().replaceListings(this.listings);
+      useOrderDomainStore().replaceOrders(this.orders);
+      useLifecycleDomainStore().replacePositions(this.positions);
+    },
+
     clearData() {
+      this.disconnectLiveEvents();
+      bootstrapPromise = null;
+      this.backend.loading = false;
       this.orgs = [];
       this.contracts = [];
       this.endClients = [];
@@ -115,6 +155,68 @@ export const useSaasStore = defineStore('saas', {
       this.listings = [];
       this.orders = [];
       this.positions = [];
+      this.workspaceSummary = null;
+      useRfqDomainStore().clear();
+      useOrderDomainStore().clear();
+      useLifecycleDomainStore().clear();
+    },
+
+    disconnectLiveEvents() {
+      workspaceEpoch++;
+      if (liveEventsReconnectTimer) {
+        clearTimeout(liveEventsReconnectTimer);
+        liveEventsReconnectTimer = null;
+      }
+      if (liveEventsSource) {
+        liveEventsSource.close();
+        liveEventsSource = null;
+      }
+      liveEventsConnecting = false;
+    },
+
+    /** SSE 只发台账失效信号；首次连接/重连后按当前授权回填。 */
+    async connectLiveEvents() {
+      if (!getAccessToken() || typeof EventSource === 'undefined' || liveEventsConnecting ||
+          liveEventsSource || liveEventsReconnectTimer) return;
+      const epoch = workspaceEpoch;
+      const retry = () => {
+        if (epoch !== workspaceEpoch || !getAccessToken() || liveEventsReconnectTimer) return;
+        liveEventsReconnectTimer = setTimeout(() => {
+          liveEventsReconnectTimer = null;
+          void this.connectLiveEvents();
+        }, 3000);
+      };
+      liveEventsConnecting = true;
+      try {
+        const {ticket} = await api.createEventsTicket();
+        if (epoch !== workspaceEpoch || !getAccessToken()) return;
+        const url = `/api/events/stream?ticket=${encodeURIComponent(ticket)}`;
+        const es = new EventSource(url);
+        liveEventsSource = es;
+        es.onmessage = (ev) => {
+          if (epoch !== workspaceEpoch || liveEventsSource !== es) return;
+          try {
+            const data = JSON.parse(String(ev.data || '{}')) as {type?: string; domains?: unknown[]};
+            if (data.type !== 'workspace.changed' && data.type !== 'workspace.ready') return;
+            const domains = WORKSPACE_DOMAINS.filter(domain => Array.isArray(data.domains) && data.domains.includes(domain));
+            for (const domain of domains) this.workspaceRevision[domain]++;
+            void Promise.all([this.hydrateListCaches(domains, data.type === 'workspace.ready'), this.refreshSummary()]);
+          } catch {
+            // ignore malformed
+          }
+        };
+        es.onerror = () => {
+          // ticket 一次性：关掉后延迟重新签发，避免用失效 URL 空转重连
+          es.close();
+          if (epoch !== workspaceEpoch || liveEventsSource !== es) return;
+          liveEventsSource = null;
+          retry();
+        };
+      } catch {
+        retry();
+      } finally {
+        if (epoch === workspaceEpoch) liveEventsConnecting = false;
+      }
     },
 
     applyBootstrapPayload(payload: Awaited<ReturnType<typeof api.bootstrap>>) {
@@ -122,42 +224,132 @@ export const useSaasStore = defineStore('saas', {
       this.orgs = payload.orgs;
       this.contracts = payload.contracts || [];
       this.endClients = payload.endClients;
-      this.rfqs = payload.rfqs;
+      // workspace 模式下列表为空，保留旧缓存直至 hydrateListCaches 覆盖；full 模式直接写入
+      if (payload.rfqs.length || payload.orders.length || payload.positions.length) {
+        this.rfqs = payload.rfqs;
+        this.orders = payload.orders;
+        this.positions = payload.positions;
+      } else if (payload.rfqs.length === 0 && payload.orders.length === 0 && payload.positions.length === 0) {
+        // 明确空壳：先清空，避免展示过期数据；随后 hydrate
+        this.rfqs = [];
+        this.orders = [];
+        this.positions = [];
+      }
       this.dailyQuotes = payload.dailyQuotes;
       this.listings = payload.listings;
-      this.orders = payload.orders;
-      this.positions = payload.positions;
       useCatalog().hydrate(payload.catalog);
+      this.syncDomainStores();
+    },
+
+    async refreshSummary() {
+      const epoch = workspaceEpoch;
+      const request = ++summaryRequest;
+      try {
+        const summary = await api.workspaceSummary();
+        if (epoch === workspaceEpoch && request === summaryRequest) this.workspaceSummary = summary;
+      } catch {
+        // 角标失败不阻断主流程
+      }
+    },
+
+    /** 用分页 API 回填列表缓存（有上限），供尚未切服务端分页的 Desk/Issuer 视图过渡 */
+    async hydrateListCaches(domains: WorkspaceDomain[] = WORKSPACE_DOMAINS, resetUnauthorized = false) {
+      const epoch = workspaceEpoch;
+      const filters = {page: 1, pageSize: LIST_CACHE_PAGE_SIZE};
+      const run = async <T>(domain: WorkspaceDomain, load: () => Promise<{items: T[]}>, apply: (rows: T[]) => void) => {
+        const request = ++cacheRequest[domain];
+        if (!domains.includes(domain)) {
+          if (resetUnauthorized) apply([]);
+          return;
+        }
+        try {
+          const res = await load();
+          if (epoch === workspaceEpoch && request === cacheRequest[domain]) apply(res.items);
+        } catch {
+          // 由独立台账显示查询错误，不阻断工作台。
+        }
+      };
+      await Promise.all([
+        ...(domains.includes('rfq') || resetUnauthorized ? [run('rfq', () => api.queryRfqs(filters), rows => {
+          this.rfqs = rows;
+          useRfqDomainStore().replaceRfqs(rows);
+        })] : []),
+        ...(domains.includes('order') || resetUnauthorized ? [run('order', () => api.queryOrders(filters), rows => {
+          this.orders = rows;
+          useOrderDomainStore().replaceOrders(rows);
+        })] : []),
+        ...(domains.includes('position') || resetUnauthorized ? [run('position', () => api.queryPositions(filters), rows => {
+          this.positions = rows;
+          useLifecycleDomainStore().replacePositions(rows);
+        })] : []),
+      ]);
+    },
+
+    /**
+     * 写操作后的选择性刷新。
+     * - lists：仅刷新分页缓存 + 角标（默认，最快）
+     * - shell：workspace bootstrap（机构/合约/客户/拼单/每日报价）+ 列表缓存 + 角标
+     */
+    async refreshAfterWrite(scope: 'lists' | 'shell' = 'lists') {
+      if (scope === 'shell') {
+        await this.bootstrap();
+        return;
+      }
+      await Promise.all([this.hydrateListCaches(), this.refreshSummary()]);
     },
 
     async bootstrap() {
+      if (bootstrapPromise) return bootstrapPromise;
       const auth = useAuthStore();
       if (!auth.isAuthenticated) return;
-      this.backend.loading = true;
-      try {
-        const [data, health] = await Promise.all([api.bootstrap(), api.health()]);
-        this.applyBootstrapPayload(data);
-        this.backend = {
-          connected: Boolean(health.ok),
-          db: health.db,
-          redis: health.redis,
-          loading: false,
-        };
-      } catch (err) {
-        this.backend = {
-          connected: false,
-          db: 'offline',
-          redis: 'offline',
-          loading: false,
-          error: err instanceof Error ? err.message : '连接后端失败',
-        };
-        throw err;
-      }
+      const epoch = workspaceEpoch;
+      bootstrapPromise = (async () => {
+        this.backend.loading = true;
+        try {
+          const [data, health] = await Promise.all([api.bootstrap('workspace'), api.health()]);
+          if (epoch !== workspaceEpoch) return;
+          this.applyBootstrapPayload(data);
+          await Promise.all([this.hydrateListCaches(), this.refreshSummary()]);
+          if (epoch !== workspaceEpoch) return;
+          await this.connectLiveEvents();
+          if (epoch !== workspaceEpoch) return;
+          this.backend = {
+            connected: Boolean(health.ok),
+            db: health.db,
+            redis: health.redis,
+            loading: false,
+            demoFeatures: Boolean(health.demoFeatures),
+          };
+        } catch (err) {
+          if (epoch !== workspaceEpoch) return;
+          this.backend = {
+            connected: false,
+            db: 'offline',
+            redis: 'offline',
+            loading: false,
+            demoFeatures: false,
+            error: err instanceof Error ? err.message : '连接后端失败',
+          };
+          throw err;
+        } finally {
+          if (epoch === workspaceEpoch) bootstrapPromise = null;
+        }
+      })();
+      return bootstrapPromise;
+    },
+
+    /** 路由门控用：确保机构配置已拉取后再判断业务模块 */
+    async ensureWorkspaceLoaded() {
+      const auth = useAuthStore();
+      if (!auth.isAuthenticated) return;
+      if (this.orgs.length > 0 && !this.backend.loading) return;
+      await this.bootstrap();
     },
 
     async resetDemo() {
       const data = await api.resetAll();
       this.applyBootstrapPayload(data);
+      await this.refreshSummary();
     },
 
     // ==================== 1. End Client 管理 ====================
@@ -478,8 +670,8 @@ export const useSaasStore = defineStore('saas', {
     },
 
     // ==================== 7. 存续观察事件记录 & 行情自动评估 ====================
-    async recordObservation(positionId: string, observedPricePct: number, date: string) {
-      await api.observePosition(positionId, observedPricePct, date);
+    async recordObservation(positionId: string, observedPricePct: number, date: string, sourceRef: string, periodHighPct?: number) {
+      await api.observePosition(positionId, observedPricePct, date, sourceRef, periodHighPct);
       await this.bootstrap();
     },
 
@@ -487,15 +679,11 @@ export const useSaasStore = defineStore('saas', {
       positionId: string,
       options?: {asOfDate?: string; forceNextPeriod?: boolean; spotOverrides?: Record<string, number>},
     ) {
-      const res = await api.evaluatePositionMarket(positionId, options);
-      await this.bootstrap();
-      return res;
+      return api.evaluatePositionMarket(positionId, options);
     },
 
     async runLifecycleBatch(asOfDate?: string) {
-      const res = await api.runLifecycleBatch(asOfDate);
-      await this.bootstrap();
-      return res;
+      return api.runLifecycleBatch(asOfDate);
     },
 
     // ==================== 8. 每日报价、机构准入与机构合约 ====================
@@ -515,7 +703,9 @@ export const useSaasStore = defineStore('saas', {
       roleType: OrgRoleType;
       buyerType?: BuyerOrgType;
       dailyRfqLimit?: number;
+      orderApprovalEnabled?: boolean;
       approvalThresholdUsd?: number;
+      buyerBusinessModules?: Organization['buyerBusinessModules'];
       creditLimitUsd?: number;
       creditRating?: string;
       quoteChannel?: IssuerQuoteChannel;
@@ -542,7 +732,9 @@ export const useSaasStore = defineStore('saas', {
         shortCode?: string;
         buyerType?: BuyerOrgType;
         dailyRfqLimit?: number;
+        orderApprovalEnabled?: boolean;
         approvalThresholdUsd?: number;
+        buyerBusinessModules?: Organization['buyerBusinessModules'];
         creditLimitUsd?: number;
         creditRating?: string;
         quoteChannel?: IssuerQuoteChannel;

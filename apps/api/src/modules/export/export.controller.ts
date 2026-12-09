@@ -43,6 +43,7 @@ export class ExportController {
       page: res.page,
       pageSize: res.pageSize,
       totalPages: res.totalPages,
+      stats: res.stats,
     };
   }
 
@@ -78,6 +79,7 @@ export class ExportController {
       page: res.page,
       pageSize: res.pageSize,
       totalPages: res.totalPages,
+      stats: res.stats,
     };
   }
 

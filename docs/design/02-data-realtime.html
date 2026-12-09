@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>数据与实时</title>
+  <style>html { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f4f1ea; color: #1c1915; font: 16px/1.65 "Iowan Old Style", Palatino, "Songti SC", "Source Han Serif SC", serif; }
+.layout { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow: auto; padding: 28px 18px 40px; background: #1c1915; color: #f6f1e8; }
+nav a { color: inherit; text-decoration: none; }
+nav .brand { display: block; margin-bottom: 22px; font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; color: #d7c4a3; }
+nav h2 { margin: 18px 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: #a89880; font-weight: 600; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 6px 8px; border-radius: 6px; font-size: 14px; line-height: 1.4; }
+nav li a:hover, nav li a.current { background: #3a332b; }
+main { padding: 42px 7vw 80px; max-width: 1080px; }
+article h1 { margin: 0 0 18px; font-size: 36px; line-height: 1.2; }
+article h2 { margin: 34px 0 12px; padding-top: 8px; font-size: 22px; border-top: 1px solid #e4d9c8; }
+article h3 { margin: 24px 0 8px; font-size: 18px; }
+article p { margin: 0 0 12px; }
+article ul, article ol { margin: 0 0 14px; padding-left: 1.3em; }
+article li { margin: 4px 0; }
+article a { color: #0e6b5c; }
+code { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.88em; background: #efe6d6; padding: 0 4px; border-radius: 4px; }
+.table-wrap { overflow: auto; margin: 0 0 18px; border: 1px solid #e4d9c8; border-radius: 10px; background: #fffdf8; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.45; }
+th, td { padding: 9px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid #efe6d6; }
+th { background: #1c1915; color: #f6f1e8; font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.mermaid { margin: 8px 0 18px; background: #fffdf8; border: 1px solid #e4d9c8; border-radius: 10px; padding: 12px; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  nav { position: relative; height: auto; }
+  main { padding: 28px 18px 64px; }
+}</style>
+</head>
+<body>
+  <div class="layout">
+    <nav>
+      <a class="brand" href="../index.html">EasyConnect 文档</a>
+      <h2>知识库</h2>
+      <ul>
+        <li><a href="../knowledge/01-user-roles.html">用户角色</a></li>
+        <li><a href="../knowledge/02-product-parameters.html">产品参数</a></li>
+        <li><a href="../knowledge/03-product-definitions.html">产品定义</a></li>
+        <li><a href="../knowledge/quotation/01-background.html">询价</a></li>
+        <li><a href="../knowledge/quotation/02-daily-quote.html">每日询价</a></li>
+        <li><a href="../knowledge/marketplace.html">Tap-on 拼单</a></li>
+        <li><a href="../knowledge/order-lifecycle/01-order.html">订单</a></li>
+        <li><a href="../knowledge/order-lifecycle/02-lifecycle.html">存续</a></li>
+      </ul>
+      <h2>设计</h2>
+      <ul>
+        <li><a href="01-architecture.html">工作台架构</a></li>
+        <li><a class="current" href="02-data-realtime.html">数据与实时</a></li>
+      </ul>
+    </nav>
+    <main><article>
+      <h1>数据与实时</h1>
+      <p>约定工作台如何拉数、如何推角标，以及库表硬化与条款版本策略。业务含义见知识库对应页。</p>
+
+      <h2>Bootstrap 两种模式</h2>
+      <div class="table-wrap"><table><thead><tr><th>模式</th><th>用途</th><th>返回内容</th></tr></thead><tbody>
+        <tr><td><code>mode=workspace</code>（前端默认）</td><td>日常登录壳层</td><td>用户、机构、合约、客户、产品目录、每日报价板、拼单列表；<strong>询价 / 订单 / 持仓为空数组</strong></td></tr>
+        <tr><td><code>mode=full</code> 或缺省</td><td>E2E、运维全量快照、系统重置回包</td><td>上述 + 全量可见范围内的询价、订单、持仓（仍做三边与价格隔离）</td></tr>
+      </tbody></table></div>
+      <p>Workspace 登录后，前端会：① 调 <code>GET /workspace/summary</code> 填导航角标；② 用分页 API 各拉一页（上限约 200）回填列表缓存，供尚未完全切分页的 Desk / Issuer 询价视图过渡。</p>
+
+      <h2>分页列表 API</h2>
+      <div class="table-wrap"><table><thead><tr><th>接口</th><th>权限</th><th>要点</th></tr></thead><tbody>
+        <tr><td><code>GET /api/rfqs</code></td><td><code>rfq:read</code></td><td>分页 + 筛选；<code>stats</code> 为可见全集（pending / quoted / ordered）</td></tr>
+        <tr><td><code>GET /api/orders</code></td><td><code>order:read</code></td><td>支持业务组合状态（如 <code>in_flight</code>、<code>post_trade</code>、<code>last_look_group</code>）；返回丰富 <code>stats</code></td></tr>
+        <tr><td><code>GET /api/positions</code></td><td><code>lifecycle:read</code></td><td>须声明在 <code>:id</code> 路由之前；返回 active / closed / ki / notional 等 <code>stats</code></td></tr>
+      </tbody></table></div>
+      <p><code>stats</code> 在应用状态 / 关键词筛选<strong>之前</strong>按行级可见性聚合，保证指标条不被当前筛选项「吃掉」。</p>
+
+      <h2>工作台摘要角标</h2>
+      <p><code>GET /api/workspace/summary</code> 只做聚合，不返回行数据。字段分 <code>badges</code>（导航待办）与 <code>counts</code>（粗略总量）。前端 <code>App.vue</code> 优先读 summary，缺失时才回退本地列表计数。</p>
+
+      <h2>SSE 实时通道</h2>
+      <pre class="mermaid">flowchart LR
+  write[业务写操作] --> audit[AuditService.log]
+  audit --> bus[EventsService 频道广播]
+  bus --> sse["GET /api/events/stream?access_token="]
+  sse --> fe[前端 EventSource]
+  fe --> refresh[refreshSummary + hydrateListCaches]</pre>
+      <ul>
+        <li>EventSource 无法带 Authorization Header，故用 query <code>access_token</code>；路由标记 <code>@Public()</code> 后在控制器内验票。</li>
+        <li>频道：<code>user:</code>、<code>org:</code>、<code>side:</code>、<code>side:…:org:…</code>；审计目标类型为 rfq / order / position / listing 等时广播。</li>
+        <li>前端 400ms 防抖合并连点；心跳 <code>ping</code> 保活。多实例时可换 Redis Pub/Sub，订阅接口不变。</li>
+      </ul>
+
+      <h2>条款 schema 与可检索列</h2>
+      <ul>
+        <li><code>normalizeTerms</code> 写入时盖戳 <code>_schemaVersion</code>（当前为 1），并抽出 <code>underlying</code>、<code>tenor</code>、<code>strike</code> 等 canonical 字段。</li>
+        <li>库表 <code>RfqRequest</code> / <code>TradeOrder</code> 增加 <code>underlying</code>、<code>termsSchemaVersion</code> 列与索引；回填脚本：<code>prisma/scripts/c2-backfill-underlying.sql</code>。</li>
+      </ul>
+
+      <h2>Prisma 硬化（C1）</h2>
+      <ul>
+        <li>已加：机构 / 用户 / 合约 / 客户外键关系；询价、订单、持仓、审计等检索索引。</li>
+        <li>待维护窗口：DateTime / 枚举升级脚本 <code>prisma/scripts/c1-datetime-enum-hardening.sql</code>（需备份并在测试库演练，应用层仍可读 String 展示时间）。</li>
+        <li>生产 / CI 用版本化迁移：<code>cd apps/api &amp;&amp; pnpm prisma:migrate</code>（<code>prisma migrate deploy</code>）。本地空库也可直接 migrate；已有库首次接入可 <code>prisma migrate resolve --applied 20260308120000_init</code> 后再改 schema。</li>
+        <li><code>prisma db push</code> 仅作本地急用，不作为生产发布路径。</li>
+      </ul>
+
+      <h2>生产隔离（演示能力）</h2>
+      <ul>
+        <li>环境变量见 <code>apps/api/.env.example</code>。生产必须设强 <code>JWT_SECRET</code> 与 <code>CORS_ORIGINS</code>。</li>
+        <li><code>EC_DEMO_FEATURES</code>：控制自动灌种、重置库、模拟报价、模拟投行回执。生产缺省关闭；开发缺省开启。</li>
+        <li>健康检查 <code>GET /api/health</code> 返回 <code>demoFeatures</code>；前端据此隐藏「重置库 / 模拟*」按钮。</li>
+        <li>SSE：客户端先 <code>POST /api/events/ticket</code> 再 <code>?ticket=</code> 连接；生产拒绝把长期 <code>access_token</code> 放进 URL。</li>
+      </ul>
+
+      <h2>审计检索</h2>
+      <p><code>GET /api/audit-logs</code> 支持 <code>keyword</code> / <code>action</code> / <code>targetType</code> / <code>actorSide</code> 与分页，返回 <code>{ items, total, page, … }</code>。内部价脱敏负面用例仍由 E2E 覆盖（买方不可见 nakedValue / UF 等）。</p>
+    </article></main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>mermaid.initialize({startOnLoad: true, theme: 'neutral', securityLevel: 'loose'});</script>
+</body>
+</html>

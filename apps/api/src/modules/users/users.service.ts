@@ -525,12 +525,48 @@ export class UsersService {
     return {ok: true};
   }
 
-  async listAuditLogs(limit = 100): Promise<AuditLogRecord[]> {
-    const rows = await this.prisma.auditLog.findMany({
-      orderBy: {id: 'desc'},
-      take: Math.min(Math.max(limit, 1), 300),
-    });
-    return rows.map((r) => ({
+  async listAuditLogs(
+    filters: {
+      limit?: number;
+      page?: number;
+      pageSize?: number;
+      keyword?: string;
+      action?: string;
+      targetType?: string;
+      actorSide?: string;
+    } = {},
+  ) {
+    const where: Record<string, unknown> = {};
+    if (filters.action?.trim()) where.action = {contains: filters.action.trim(), mode: 'insensitive'};
+    if (filters.targetType?.trim()) where.targetType = filters.targetType.trim();
+    if (filters.actorSide?.trim()) where.actorSide = filters.actorSide.trim();
+    const kw = (filters.keyword || '').trim();
+    if (kw) {
+      where.OR = [
+        {actorEmail: {contains: kw, mode: 'insensitive'}},
+        {detail: {contains: kw, mode: 'insensitive'}},
+        {targetId: {contains: kw, mode: 'insensitive'}},
+        {action: {contains: kw, mode: 'insensitive'}},
+      ];
+    }
+
+    const pageSize = Math.min(
+      300,
+      Math.max(1, filters.pageSize || filters.limit || 100),
+    );
+    const page = Math.max(1, filters.page || 1);
+
+    const [rows, total] = await Promise.all([
+      this.prisma.auditLog.findMany({
+        where,
+        orderBy: {id: 'desc'},
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+      }),
+      this.prisma.auditLog.count({where}),
+    ]);
+
+    const items: AuditLogRecord[] = rows.map((r) => ({
       id: r.id,
       actorUserId: r.actorUserId ?? undefined,
       actorEmail: r.actorEmail ?? undefined,
@@ -544,5 +580,13 @@ export class UsersService {
       ip: r.ip ?? undefined,
       createdAt: r.createdAt,
     }));
+
+    return {
+      items,
+      total,
+      page,
+      pageSize,
+      totalPages: Math.max(1, Math.ceil(total / pageSize)),
+    };
   }
 }

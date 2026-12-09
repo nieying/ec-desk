@@ -1,0 +1,119 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>工作台架构</title>
+  <style>html { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f4f1ea; color: #1c1915; font: 16px/1.65 "Iowan Old Style", Palatino, "Songti SC", "Source Han Serif SC", serif; }
+.layout { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow: auto; padding: 28px 18px 40px; background: #1c1915; color: #f6f1e8; }
+nav a { color: inherit; text-decoration: none; }
+nav .brand { display: block; margin-bottom: 22px; font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; color: #d7c4a3; }
+nav h2 { margin: 18px 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: #a89880; font-weight: 600; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 6px 8px; border-radius: 6px; font-size: 14px; line-height: 1.4; }
+nav li a:hover, nav li a.current { background: #3a332b; }
+main { padding: 42px 7vw 80px; max-width: 1080px; }
+article h1 { margin: 0 0 18px; font-size: 36px; line-height: 1.2; }
+article h2 { margin: 34px 0 12px; padding-top: 8px; font-size: 22px; border-top: 1px solid #e4d9c8; }
+article h3 { margin: 24px 0 8px; font-size: 18px; }
+article p { margin: 0 0 12px; }
+article ul, article ol { margin: 0 0 14px; padding-left: 1.3em; }
+article li { margin: 4px 0; }
+article a { color: #0e6b5c; }
+code { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.88em; background: #efe6d6; padding: 0 4px; border-radius: 4px; }
+.table-wrap { overflow: auto; margin: 0 0 18px; border: 1px solid #e4d9c8; border-radius: 10px; background: #fffdf8; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.45; }
+th, td { padding: 9px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid #efe6d6; }
+th { background: #1c1915; color: #f6f1e8; font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.mermaid { margin: 8px 0 18px; background: #fffdf8; border: 1px solid #e4d9c8; border-radius: 10px; padding: 12px; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  nav { position: relative; height: auto; }
+  main { padding: 28px 18px 64px; }
+}</style>
+</head>
+<body>
+  <div class="layout">
+    <nav>
+      <a class="brand" href="../index.html">EasyConnect 文档</a>
+      <h2>知识库</h2>
+      <ul>
+        <li><a href="../knowledge/01-user-roles.html">用户角色</a></li>
+        <li><a href="../knowledge/02-product-parameters.html">产品参数</a></li>
+        <li><a href="../knowledge/03-product-definitions.html">产品定义</a></li>
+        <li><a href="../knowledge/quotation/01-background.html">询价</a></li>
+        <li><a href="../knowledge/quotation/02-daily-quote.html">每日询价</a></li>
+        <li><a href="../knowledge/marketplace.html">Tap-on 拼单</a></li>
+        <li><a href="../knowledge/order-lifecycle/01-order.html">订单</a></li>
+        <li><a href="../knowledge/order-lifecycle/02-lifecycle.html">存续</a></li>
+      </ul>
+      <h2>设计</h2>
+      <ul>
+        <li><a class="current" href="01-architecture.html">工作台架构</a></li>
+        <li><a href="02-data-realtime.html">数据与实时</a></li>
+      </ul>
+    </nav>
+    <main><article>
+      <h1>工作台架构</h1>
+      <p>本页记录前端壳层与按边拆包约定，不替代业务知识库。业务字段与岗位权限仍以 <a href="../knowledge/01-user-roles.html">用户角色</a>、<a href="../knowledge/quotation/01-background.html">询价</a>、<a href="../knowledge/order-lifecycle/01-order.html">订单</a>、<a href="../knowledge/order-lifecycle/02-lifecycle.html">存续</a> 为准。</p>
+
+      <h2>目标</h2>
+      <ul>
+        <li>登录后先拿「壳层」数据，列表走服务端分页，避免全量 bootstrap 拖垮首屏。</li>
+        <li>买方 / 分销台 / 发行商三边路由按需加载，互不下载对方视图包。</li>
+        <li>台账交互收敛：指标条 + 服务端分页条 + 共用存续列表面板。</li>
+      </ul>
+
+      <h2>前端分层</h2>
+      <pre class="mermaid">flowchart LR
+  shell[App 壳 / 导航角标] --> bootstrap[workspace bootstrap]
+  shell --> sse[SSE 事件]
+  bootstrap --> catalog[机构 / 合约 / 客户 / 目录]
+  bootstrap --> summary[workspace summary]
+  pages[边内页面] --> api[分页 API]
+  api --> rfq["/rfqs"]
+  api --> ord["/orders"]
+  api --> pos["/positions"]
+  sse --> summary
+  sse --> cache[列表缓存 hydrate]</pre>
+
+      <h2>路由与分包</h2>
+      <div class="table-wrap"><table><thead><tr><th>约定</th><th>说明</th></tr></thead><tbody>
+        <tr><td>路由懒加载</td><td>各业务页 <code>() =&gt; import(...)</code>，按访问路径再拉 chunk</td></tr>
+        <tr><td><code>side-buyer</code> / <code>side-desk</code> / <code>side-issuer</code></td><td>Vite <code>manualChunks</code> 按 views 目录切边</td></tr>
+        <tr><td><code>vendor-vue</code> / <code>vendor-element</code> / <code>shared</code></td><td>运行时、Element Plus、领域包单独成块</td></tr>
+        <tr><td>Bundle budget</td><td><code>pnpm --filter @ec-desk/web check:bundle</code> 校验入口与 Element 包 gzip 上限</td></tr>
+      </tbody></table></div>
+
+      <h2>状态：saas 与域 Store</h2>
+      <p><code>saas</code> 仍是会话总入口（bootstrap、写操作、角标）。列表数组同步镜像到：</p>
+      <ul>
+        <li><code>rfqDomain</code>：询价、每日报价、拼单</li>
+        <li><code>orderDomain</code>：订单</li>
+        <li><code>lifecycleDomain</code>：存续持仓</li>
+      </ul>
+      <p>新页面优先读域 Store 或自拉分页 API；写操作仍经 <code>saas</code> actions，以便统一审计触发与 SSE 刷新。</p>
+
+      <h2>共用 UI 积木</h2>
+      <div class="table-wrap"><table><thead><tr><th>组件 / Composable</th><th>用途</th></tr></thead><tbody>
+        <tr><td><code>useServerPagedList</code></td><td>三边台账共用的分页状态机（page / stats / debounce）</td></tr>
+        <tr><td><code>ServerPaginationBar</code></td><td>统一分页条样式与事件</td></tr>
+        <tr><td><code>PositionListPanel</code></td><td>买方 / 分销台 / 发行商共用存续台账表与卡片</td></tr>
+        <tr><td><code>MetricStrip</code></td><td>顶部指标筛选条</td></tr>
+      </tbody></table></div>
+
+      <h2>可测纯函数拆分</h2>
+      <ul>
+        <li><code>@ec-desk/shared</code>：<code>rfqDisplay</code>（状态文案 / 最优价摘要）、<code>termsSchema</code>（条款版本与可检索字段）</li>
+        <li><code>apps/api/.../order.helpers</code>：修改历史、通道标签、发行商代录权限断言</li>
+      </ul>
+    </article></main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>mermaid.initialize({startOnLoad: true, theme: 'neutral', securityLevel: 'loose'});</script>
+</body>
+</html>

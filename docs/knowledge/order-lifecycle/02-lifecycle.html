@@ -56,12 +56,21 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a href="../marketplace.html">Marketplace</a></li><li><a href="01-order.html">订单</a></li><li><a class="current" href="02-lifecycle.html">存续</a></li></ul></nav>
+    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a href="../quotation/02-daily-quote.html">每日询价</a></li><li><a href="../marketplace.html">Tap-on 拼单</a></li><li><a href="01-order.html">订单</a></li><li><a class="current" href="02-lifecycle.html">存续</a></li></ul><h2>设计</h2><ul><li><a href="../../design/01-architecture.html">工作台架构</a></li><li><a href="../../design/02-data-realtime.html">数据与实时</a></li></ul></nav>
     <main><article>
       <h1>存续</h1>
       <p>存续从起息日开始，到提前结束或到期交割结束。多个标的时，敲出、敲入、票息和到期都看当天表现最差的一个。官方价格以计算代理人的确认为准，存续运营把结果记到终端客户的托管账户。订单怎么成交，见 <a href="01-order.html">订单</a>。每款产品的字段含义见 <a href="../03-product-definitions.html">产品定义</a>。</p>
       <p>每款产品的图是总路径。图下面的标签是不同参数场景，点开看这一组条件下钱和股票怎么走。金额是举例，票息按年化除以观察次数估算，实际天数以条款为准。多标的时把价格换成当天最差的那个。</p>
+      <h2>持仓台账怎么看</h2>
+      <ul>
+        <li><strong>服务端分页</strong>：买方客户持仓、分销台存续观察、发行商计算代理人台账均按页检索；可按存续中 / 已敲出到期 / 已敲入等状态筛选，买方还可按终端客户过滤。</li>
+        <li><strong>指标条</strong>：汇总全部笔数、存续中、已结束（及分销台侧的敲出 / 敲入计数）、名义本金合计等，便于扫一眼盘面再点进某一类。</li>
+        <li><strong>高密度台账</strong>：默认表格视图一眼看 ISIN、标的、名义、关键线与最新观察动态；可展开观察事件，或切紧凑卡片。详情抽屉查看完整条款、行情与观察日历。</li>
+        <li><strong>实时性</strong>：正式观察录入、起息入存续等动作后，仅通知有权访问相关台账的机构或岗位刷新，通知本身不携带订单编号、客户或价格。断线重连后按当前授权重新读取台账。行情试算只返回预览，不改变持仓、票息或台账事件。</li>
+      </ul>
+
       <h2 id="common">共同规则</h2>
+      <p>正式观察按已确认的官方日历逐期入账。录入计算代理确认的观察值时须注明回执来源；缺价或未确认时保留原状态，不能用当前行情代替观察日价格。同一持仓同一期的相同回执可重试，不重复入账；与已入账数据不一致的补录需要核对。</p>
       <p>参数里的存续场景目前是这些产品：FCN、Step-down FCN、BEN、ELN、AQ、DQ、Step-down SCN、Sharkfin、Performance Participation、Skyline。Phoenix、DCN、WRA 的收益路径下面一并画出，存续场景还没有把它们单列进去。VAN 是期权，到期行权或作废，不按票据观察日走。</p>
       <div class="table-wrap"><table><thead><tr><th>规则</th><th>存续里怎么用</th></tr></thead><tbody>
         <tr><td>NONE</td><td>没有敲入这一道门。到期直接用执行价判断接不接股票</td></tr>

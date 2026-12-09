@@ -18,12 +18,13 @@ import {
   type RfqRequest,
   type TradeOrder,
   projectOrderForSession,
-  projectRfqForSession,
 } from '@ec-desk/shared';
-import {mapOrder, mapRfq} from '../../common/mappers';
+import {assertBuyerModule} from '../../common/buyer-modules.guard';
+import {mapOrder, mapOrg} from '../../common/mappers';
 import type {AuthenticatedSession} from '../../common/session';
 import {AuditService} from '../../common/audit.service';
 import {PrismaService} from '../../infra/prisma.service';
+import {queryRfqLedger} from './rfq-ledger-query';
 
 export interface QueryListFilters {
   keyword?: string;
@@ -87,97 +88,8 @@ export class ExportService {
   }
 
   /** 按当前用户的三边与行级隔离检索询价列表（支持分页与多维筛选） */
-  async queryRfqs(session: AuthenticatedSession, filters: QueryListFilters, ids?: string[]) {
-    const {user} = session;
-    const where: Record<string, unknown> = {};
-    if (ids && ids.length > 0) where.id = {in: ids};
-    if (user.side === 'buyer') where.buyerOrgId = user.orgId;
-    if (filters.productCode) where.productCode = filters.productCode;
-    if (filters.status) {
-      const statuses = filters.status.split(',').map((s) => s.trim()).filter(Boolean);
-      if (statuses.length === 1) where.status = statuses[0];
-      else if (statuses.length > 1) where.status = {in: statuses};
-    }
-
-    const [rows, allowedClientIds] = await Promise.all([
-      this.prisma.rfqRequest.findMany({
-        where,
-        include: {issuerQuotes: true},
-        orderBy: {seq: 'desc'},
-        take: 5000,
-      }),
-      this.getAllowedClientIds(session),
-    ]);
-
-    const coveredSet = new Set(user.coveredOrgIds || []);
-    const linkedEcId = user.linkedEndClientId;
-    const kw = (filters.keyword || '').trim().toLowerCase();
-    const dateFrom = (filters.dateFrom || '').trim();
-    const dateTo = (filters.dateTo || '').trim();
-
-    let items = rows
-      .map((r) => projectRfqForSession(mapRfq(r), session))
-      .filter((r): r is RfqRequest => r !== null)
-      .filter((r) => {
-        if (user.side === 'buyer' && linkedEcId) return r.endClientId === linkedEcId;
-        if (user.side === 'buyer' && user.dataScope === 'self') {
-          if (!r.endClientId) return !r.createdByUserId || r.createdByUserId === user.id;
-          return allowedClientIds.has(r.endClientId);
-        }
-        if (user.side === 'desk' && user.dataScope === 'covered_orgs') {
-          return coveredSet.has(r.buyerOrgId);
-        }
-        return true;
-      })
-      .map((r) => {
-        if (user.side === 'desk' && !user.canViewInternalPrice) {
-          return {
-            ...r,
-            issuerQuotes: r.issuerQuotes.map((q) => ({...q, nakedValue: undefined, uf: undefined, grossMargin: undefined})),
-          };
-        }
-        return r;
-      });
-
-    if (kw) {
-      items = items.filter((r) => {
-        const hay = [
-          r.code,
-          r.productName,
-          r.productCode,
-          r.buyerOrgName,
-          r.endClientName,
-          r.advisorName,
-          r.terms?.underlying,
-          r.contractName,
-          ...r.issuerQuotes.map((q) => q.issuerName),
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase();
-        return hay.includes(kw);
-      });
-    }
-    if (dateFrom) items = items.filter((r) => r.createdAt.slice(0, 10) >= dateFrom);
-    if (dateTo) items = items.filter((r) => r.createdAt.slice(0, 10) <= dateTo);
-    if (filters.onlyQuotable) {
-      items = items.filter((r) => r.status === 'released' && r.issuerQuotes.length > 0);
-    }
-
-    const total = items.length;
-    const page = Math.max(1, Number(filters.page) || 1);
-    const pageSize = Math.min(200, Math.max(1, Number(filters.pageSize) || 20));
-    const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const start = (page - 1) * pageSize;
-
-    return {
-      items: items.slice(start, start + pageSize),
-      allFiltered: items,
-      total,
-      page,
-      pageSize,
-      totalPages,
-    };
+  queryRfqs(session: AuthenticatedSession, filters: QueryListFilters) {
+    return queryRfqLedger(this.prisma, session, filters);
   }
 
   /** 按当前用户的三边与行级隔离检索订单列表（支持分页与多维筛选） */
@@ -190,16 +102,7 @@ export class ExportService {
     if (filters.productCode) where.productCode = filters.productCode;
     if (filters.contractMode) where.contractMode = filters.contractMode;
     if (filters.placedByMode) where.placedByMode = filters.placedByMode;
-    if (filters.status) {
-      const rawStatuses = filters.status.split(',').map((s) => s.trim()).filter(Boolean);
-      if (rawStatuses.length === 1 && rawStatuses[0] === 'cancelled') {
-        where.status = {in: ['cancelled', 'rejected_internal', 'declined_issuer']};
-      } else if (rawStatuses.length === 1) {
-        where.status = rawStatuses[0];
-      } else if (rawStatuses.length > 1) {
-        where.status = {in: rawStatuses};
-      }
-    }
+    // 状态筛选放到内存，便于角标 stats 不受当前筛选项影响
 
     const [rows, allowedClientIds] = await Promise.all([
       this.prisma.tradeOrder.findMany({
@@ -237,6 +140,27 @@ export class ExportService {
         return o;
       });
 
+    const stats = {
+      total: items.length,
+      pendingApproval: items.filter((o) => o.status === 'pending_approval').length,
+      pendingLastLook: items.filter((o) => o.status === 'pending_last_look').length,
+      repriced: items.filter((o) => o.status === 'repriced').length,
+      lastLookGroup: items.filter((o) => o.status === 'pending_last_look' || o.status === 'repriced').length,
+      pendingFlow: items.filter((o) =>
+        ['pending_approval', 'pending_last_look', 'repriced'].includes(o.status),
+      ).length,
+      confirmed: items.filter((o) => o.status === 'confirmed').length,
+      tsConfirmed: items.filter((o) => o.status === 'ts_confirmed').length,
+      settled: items.filter((o) => o.status === 'settled').length,
+      activeDone: items.filter((o) => ['confirmed', 'ts_confirmed', 'settled'].includes(o.status)).length,
+      readyFixing: items.filter(
+        (o) => (o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent,
+      ).length,
+      rejected: items.filter((o) =>
+        ['cancelled', 'rejected_internal', 'declined_issuer'].includes(o.status),
+      ).length,
+    };
+
     if (kw) {
       items = items.filter((o) => {
         const hay = [
@@ -260,6 +184,34 @@ export class ExportService {
     }
     if (dateFrom) items = items.filter((o) => o.createdAt.slice(0, 10) >= dateFrom);
     if (dateTo) items = items.filter((o) => o.createdAt.slice(0, 10) <= dateTo);
+    if (filters.status) {
+      const rawStatuses = filters.status.split(',').map((s) => s.trim()).filter(Boolean);
+      if (rawStatuses.length === 1) {
+        const key = rawStatuses[0];
+        if (key === 'cancelled' || key === 'rejected') {
+          items = items.filter((o) =>
+            ['cancelled', 'rejected_internal', 'declined_issuer'].includes(o.status),
+          );
+        } else if (key === 'last_look_group') {
+          items = items.filter((o) => o.status === 'pending_last_look' || o.status === 'repriced');
+        } else if (key === 'active_done_group') {
+          items = items.filter((o) => ['confirmed', 'ts_confirmed', 'settled'].includes(o.status));
+        } else if (key === 'pending_flow' || key === 'in_flight') {
+          items = items.filter((o) =>
+            ['pending_approval', 'pending_last_look', 'repriced'].includes(o.status),
+          );
+        } else if (key === 'ready_fixing' || key === 'post_trade') {
+          items = items.filter(
+            (o) => (o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent,
+          );
+        } else {
+          items = items.filter((o) => o.status === key);
+        }
+      } else if (rawStatuses.length > 1) {
+        const set = new Set(rawStatuses);
+        items = items.filter((o) => set.has(o.status));
+      }
+    }
 
     const total = items.length;
     const page = Math.max(1, Number(filters.page) || 1);
@@ -274,6 +226,7 @@ export class ExportService {
       page,
       pageSize,
       totalPages,
+      stats,
     };
   }
 
@@ -505,6 +458,12 @@ export class ExportService {
       throw new BadRequestException('不支持的导出模块');
     }
     this.assertModuleReadPermission(session, input.module);
+    if (session.side === 'buyer') {
+      const buyer = await this.prisma.organization.findUnique({where: {id: session.buyerOrgId}});
+      const mapped = buyer ? mapOrg(buyer) : null;
+      if (input.module === 'rfq') assertBuyerModule(session, mapped, 'rfq', 'export');
+      if (input.module === 'order') assertBuyerModule(session, mapped, 'order', 'export');
+    }
     const format: ExportFormat = input.format === 'csv' ? 'csv' : 'xlsx';
     const {valid, rejectedKeys} = sanitizeExportColumns(input.module, input.columns || [], session.user);
     if (rejectedKeys.length > 0) {
@@ -516,8 +475,8 @@ export class ExportService {
 
     let flatRows: Array<Record<string, string | number>> = [];
     if (input.module === 'rfq') {
-      const res = await this.queryRfqs(session, {...(input.filters || {}), page: 1, pageSize: 5000}, input.ids);
-      flatRows = res.allFiltered.map((r) => this.flattenRfq(r, session.user.canViewInternalPrice));
+      const res = await queryRfqLedger(this.prisma, session, input.filters || {}, {ids: input.ids});
+      flatRows = res.items.map((r) => this.flattenRfq(r, session.user.canViewInternalPrice));
     } else {
       const res = await this.queryOrders(session, {...(input.filters || {}), page: 1, pageSize: 5000}, input.ids);
       flatRows = res.allFiltered.map((o) => this.flattenOrder(o, session.user.canViewInternalPrice));

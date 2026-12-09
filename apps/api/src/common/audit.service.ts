@@ -1,11 +1,16 @@
 import {Inject, Injectable} from '@nestjs/common';
+import type {Prisma} from '@prisma/client';
+import {randomUUID} from 'node:crypto';
 import type {ActiveSession, AuthUser} from '@ec-desk/shared';
 import {PrismaService} from '../infra/prisma.service';
+import {reviseWorkspace} from '../infra/workspace-revisions';
 import {nowLabel} from './mappers';
 
 @Injectable()
 export class AuditService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+  ) {}
 
   async log(
     session: ActiveSession & {user?: AuthUser; ip?: string},
@@ -14,15 +19,29 @@ export class AuditService {
     targetId: string,
     detail: string,
   ) {
+    await this.prisma.$transaction(tx => this.record(tx, session, action, targetType, targetId, detail));
+  }
+
+  async record(
+    db: Prisma.TransactionClient,
+    session: ActiveSession & {user?: AuthUser; ip?: string},
+    action: string,
+    targetType: string,
+    targetId: string,
+    detail: string,
+    context?: Parameters<typeof reviseWorkspace>[4],
+  ) {
     const user = session.user;
-    await this.prisma.auditLog.create({
+    const actorOrgId =
+      user?.orgId || (session.side === 'buyer' ? session.buyerOrgId : session.issuerOrgId || 'org-desk');
+    await db.auditLog.create({
       data: {
-        id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: `aud-${Date.now()}-${randomUUID()}`,
         actorUserId: user?.id ?? null,
         actorEmail: user?.email ?? null,
         actorRole: user?.roleCode ?? null,
         actorSide: session.side,
-        actorOrgId: user?.orgId || (session.side === 'buyer' ? session.buyerOrgId : session.issuerOrgId || 'org-desk'),
+        actorOrgId,
         action,
         targetType,
         targetId,
@@ -31,6 +50,7 @@ export class AuditService {
         createdAt: nowLabel(),
       },
     });
+    await reviseWorkspace(db, action, targetType, targetId, context);
   }
 
   async logAuthEvent(

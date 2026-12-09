@@ -76,10 +76,18 @@
             <strong class="mono">{{ org.dailyRfqLimit ? `${org.dailyRfqLimit} 次/日` : '不限' }}</strong>
           </span>
           <span class="risk-pill">
+            <small>交易订单审批</small>
+            <strong>{{ org.orderApprovalEnabled === false ? '未开通' : '已开通' }}</strong>
+          </span>
+          <span v-if="org.orderApprovalEnabled !== false" class="risk-pill">
             <small>单笔内部审批阈值</small>
             <strong class="mono">
               {{ org.approvalThresholdUsd ? `${org.approvalThresholdUsd.toLocaleString()} USD` : '仅复杂结构审批' }}
             </strong>
+          </span>
+          <span class="risk-pill">
+            <small>业务模块</small>
+            <strong>{{ summarizeBuyerModules(org) }}</strong>
           </span>
         </div>
 
@@ -252,15 +260,44 @@
             />
           </label>
           <label class="field">
-            <span>单笔内部审批阈值（USD，0 为仅复杂结构）</span>
-            <el-input
-              v-model.number="createForm.approvalThresholdUsd"
-              type="number"
-              :min="0"
-              :step="100000"
-              data-testid="input-org-approval-threshold"
-            />
+            <span>交易订单审批</span>
+            <div style="margin-top: 6px">
+              <el-switch v-model="createForm.orderApprovalEnabled" active-text="开通" inactive-text="关闭" data-testid="switch-org-order-approval" />
+            </div>
+            <p class="hint" style="margin: 6px 0 0">关闭后新单不经内部审批，直接送发行商 Last Look。有待审单时不可关闭。</p>
           </label>
+        </div>
+        <label v-if="createForm.orderApprovalEnabled" class="field">
+          <span>单笔内部审批阈值（USD，0 为仅复杂结构）</span>
+          <el-input
+            v-model.number="createForm.approvalThresholdUsd"
+            type="number"
+            :min="0"
+            :step="100000"
+            data-testid="input-org-approval-threshold"
+          />
+        </label>
+        <div class="field" data-testid="buyer-modules-create">
+          <span>业务模块与子功能（默认全开，与岗位权限取交集）</span>
+          <p class="hint" style="margin: 6px 0 8px">关闭模块后该机构侧栏不显示对应菜单；子功能控制按钮与写接口。</p>
+          <div v-for="mod in moduleCatalog" :key="mod.key" class="module-config-card">
+            <div class="row-top" style="margin-bottom: 6px">
+              <div>
+                <strong>{{ mod.label }}</strong>
+                <div class="hint">{{ mod.description }}</div>
+              </div>
+              <el-switch v-model="createForm.buyerBusinessModules[mod.key].enabled" active-text="开通" inactive-text="关闭" />
+            </div>
+            <div v-if="createForm.buyerBusinessModules[mod.key].enabled" class="module-feature-list">
+              <label v-for="feat in mod.features" :key="feat.key" class="module-feature-item">
+                <input v-model="createForm.buyerBusinessModules[mod.key].features[feat.key]" type="checkbox" />
+                <span>
+                  <strong>{{ feat.label }}</strong>
+                  <small class="hint">{{ feat.description }}</small>
+                </span>
+              </label>
+            </div>
+          </div>
         </div>
       </template>
 
@@ -365,9 +402,42 @@
             <el-input v-model.number="editForm.dailyRfqLimit" type="number" :min="0" :step="10" />
           </label>
           <label class="field">
-            <span>单笔内部审批阈值（USD）</span>
-            <el-input v-model.number="editForm.approvalThresholdUsd" type="number" :min="0" :step="100000" />
+            <span>交易订单审批</span>
+            <div style="margin-top: 6px">
+              <el-switch v-model="editForm.orderApprovalEnabled" active-text="开通" inactive-text="关闭" />
+            </div>
+            <p class="hint" style="margin: 6px 0 0">
+              关闭后<strong>新单</strong>不经内部审批，直接送发行商 Last Look。若仍有待内部审批订单，系统会禁止关闭，须先全部通过或否决。
+            </p>
           </label>
+        </div>
+        <label v-if="editForm.orderApprovalEnabled" class="field">
+          <span>单笔内部审批阈值（USD）</span>
+          <el-input v-model.number="editForm.approvalThresholdUsd" type="number" :min="0" :step="100000" />
+        </label>
+        <div class="field" data-testid="buyer-modules-edit">
+          <span>业务模块与子功能（默认全开，与岗位权限取交集）</span>
+          <p class="hint" style="margin: 6px 0 8px">
+            关闭模块后该机构侧栏不显示对应菜单；子功能控制按钮与写接口。关闭「交易订单」模块或「内部审批」子功能前，须先清空待内部审批订单。
+          </p>
+          <div v-for="mod in moduleCatalog" :key="mod.key" class="module-config-card">
+            <div class="row-top" style="margin-bottom: 6px">
+              <div>
+                <strong>{{ mod.label }}</strong>
+                <div class="hint">{{ mod.description }}</div>
+              </div>
+              <el-switch v-model="editForm.buyerBusinessModules[mod.key].enabled" active-text="开通" inactive-text="关闭" />
+            </div>
+            <div v-if="editForm.buyerBusinessModules[mod.key].enabled" class="module-feature-list">
+              <label v-for="feat in mod.features" :key="feat.key" class="module-feature-item">
+                <input v-model="editForm.buyerBusinessModules[mod.key].features[feat.key]" type="checkbox" />
+                <span>
+                  <strong>{{ feat.label }}</strong>
+                  <small class="hint">{{ feat.description }}</small>
+                </span>
+              </label>
+            </div>
+          </div>
         </div>
       </template>
       <label v-else-if="editTarget.roleType === 'issuer'" class="field">
@@ -557,7 +627,17 @@
 <script setup lang="ts">
 import {computed, reactive, ref} from 'vue';
 import {ElMessage} from 'element-plus';
-import type {BuyerOrgType, ContractMode, Organization, OrgRoleType} from '@ec-desk/shared';
+import {
+  BUYER_BUSINESS_MODULE_CATALOG,
+  defaultBuyerBusinessModules,
+  normalizeBuyerBusinessModules,
+  summarizeBuyerModules,
+  type BuyerBusinessModules,
+  type BuyerOrgType,
+  type ContractMode,
+  type Organization,
+  type OrgRoleType,
+} from '@ec-desk/shared';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
 import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
@@ -613,7 +693,9 @@ const createForm = reactive({
   contactEmail: '',
   buyerType: 'EAM' as BuyerOrgType,
   dailyRfqLimit: 50,
+  orderApprovalEnabled: true,
   approvalThresholdUsd: 1_000_000,
+  buyerBusinessModules: defaultBuyerBusinessModules() as BuyerBusinessModules,
   creditLimitUsd: 50_000_000,
   allowedProducts: [] as string[],
   allowedIssuers: [] as string[],
@@ -622,12 +704,16 @@ const createForm = reactive({
   adminEmail: '',
 });
 
+const moduleCatalog = BUYER_BUSINESS_MODULE_CATALOG;
+
 const editTarget = ref<Organization | null>(null);
 const editForm = reactive({
   name: '',
   contactEmail: '',
   dailyRfqLimit: 50,
+  orderApprovalEnabled: true,
   approvalThresholdUsd: 1_000_000,
+  buyerBusinessModules: defaultBuyerBusinessModules() as BuyerBusinessModules,
   creditLimitUsd: 50_000_000,
 });
 
@@ -688,7 +774,9 @@ function openCreateOrg() {
   createForm.contactEmail = '';
   createForm.buyerType = 'EAM';
   createForm.dailyRfqLimit = 50;
+  createForm.orderApprovalEnabled = true;
   createForm.approvalThresholdUsd = 1_000_000;
+  createForm.buyerBusinessModules = defaultBuyerBusinessModules();
   createForm.creditLimitUsd = 50_000_000;
   createForm.allowedProducts = ['FCN', 'STEP_FCN', 'PHOENIX', 'ELN', 'AQ', 'DQ', 'VAN'].filter((code) =>
     catalog.products.some((p) => p.code === code),
@@ -711,7 +799,10 @@ async function submitCreateOrg() {
       roleType: createForm.roleType,
       buyerType: createForm.roleType === 'buyer' ? createForm.buyerType : undefined,
       dailyRfqLimit: createForm.roleType === 'buyer' ? createForm.dailyRfqLimit : undefined,
+      orderApprovalEnabled: createForm.roleType === 'buyer' ? createForm.orderApprovalEnabled : undefined,
       approvalThresholdUsd: createForm.roleType === 'buyer' ? createForm.approvalThresholdUsd : undefined,
+      buyerBusinessModules:
+        createForm.roleType === 'buyer' ? normalizeBuyerBusinessModules(createForm.buyerBusinessModules) : undefined,
       creditLimitUsd: createForm.roleType === 'issuer' ? createForm.creditLimitUsd : undefined,
       allowedProducts: createForm.roleType === 'buyer' ? [...createForm.allowedProducts] : undefined,
       contactEmail: createForm.contactEmail,
@@ -754,7 +845,9 @@ function openEditOrg(org: Organization) {
   editForm.name = org.name;
   editForm.contactEmail = org.contactEmail;
   editForm.dailyRfqLimit = org.dailyRfqLimit ?? 50;
+  editForm.orderApprovalEnabled = org.orderApprovalEnabled !== false;
   editForm.approvalThresholdUsd = org.approvalThresholdUsd ?? 1_000_000;
+  editForm.buyerBusinessModules = normalizeBuyerBusinessModules(org.buyerBusinessModules);
   editForm.creditLimitUsd = org.creditLimitUsd ?? 50_000_000;
 }
 
@@ -767,7 +860,9 @@ async function submitEditOrg() {
       ...(editTarget.value.roleType === 'buyer'
         ? {
             dailyRfqLimit: editForm.dailyRfqLimit,
+            orderApprovalEnabled: editForm.orderApprovalEnabled,
             approvalThresholdUsd: editForm.approvalThresholdUsd,
+            buyerBusinessModules: normalizeBuyerBusinessModules(editForm.buyerBusinessModules),
           }
         : {}),
       ...(editTarget.value.roleType === 'issuer'
@@ -946,6 +1041,37 @@ async function deleteSingleContract() {
   border-radius: 12px;
   border: 1px solid var(--line);
   background: var(--surface-2);
+}
+
+.module-config-card {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: var(--surface-2);
+}
+
+.module-feature-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.module-feature-item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.module-feature-item input {
+  margin-top: 3px;
+}
+
+.module-feature-item small {
+  display: block;
+  margin-top: 2px;
 }
 
 .cred-box {

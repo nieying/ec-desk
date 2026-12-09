@@ -7,7 +7,7 @@
       </div>
       <div class="actions">
         <button
-          v-if="auth.can('marketplace:create')"
+          v-if="canCreateListing"
           class="solid"
           type="button"
           data-testid="btn-open-create-tapon"
@@ -64,7 +64,7 @@
             </span>
           </div>
           <button
-            v-if="auth.can('marketplace:join') && item.status !== 'delisted'"
+            v-if="canJoinListing && item.status !== 'delisted'"
             class="teal-btn btn-sm"
             type="button"
             data-testid="btn-open-join"
@@ -244,6 +244,7 @@ import {
 import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
 import {useSaasStore} from '@/stores/saas';
+import {useBuyerModules} from '@/composables/useBuyerModules';
 import {formatTermChips} from '@/utils/formatTerms';
 import ActionIcon from '@/components/ActionIcon.vue';
 import RaiseProgressWidget from '@/components/RaiseProgressWidget.vue';
@@ -252,6 +253,9 @@ import TableSkeleton from '@/components/TableSkeleton.vue';
 const auth = useAuthStore();
 const saas = useSaasStore();
 const catalog = useCatalog();
+const {hasFeature} = useBuyerModules();
+const canCreateListing = computed(() => auth.can('marketplace:create') && hasFeature('marketplace', 'create'));
+const canJoinListing = computed(() => auth.can('marketplace:join') && hasFeature('marketplace', 'join'));
 const activeListing = ref<MarketplaceListing | null>(null);
 const joinClientId = ref('');
 const joinAmount = ref(100_000);

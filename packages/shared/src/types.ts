@@ -92,8 +92,19 @@ export interface Organization {
   buyerType?: BuyerOrgType;
   /** 买方机构风控：每日询价次数上限（0 或空表示不限） */
   dailyRfqLimit?: number;
-  /** 买方机构风控：单笔下单触发本机构审批的名义本金阈值（USD，默认 1,000,000；0 表示不按金额触发） */
+  /**
+   * 买方机构风控：是否开通交易订单内部审批。
+   * false = 下单一律直通发行商 Last Look；true / 缺省 = 按阈值与复杂结构规则走审批。
+   */
+  orderApprovalEnabled?: boolean;
+  /** 买方机构风控：单笔下单触发本机构审批的名义本金阈值（USD，默认 1,000,000；0 表示不按金额触发）。仅在 orderApprovalEnabled 开启时生效 */
   approvalThresholdUsd?: number;
+  /**
+   * 买方机构业务模块与子功能开通配置。
+   * null/缺省 = 全模块全子功能开通。仅 roleType=buyer 有意义。
+   * 结构见 BuyerBusinessModules（packages/shared buyerModules）。
+   */
+  buyerBusinessModules?: import('./buyerModules').BuyerBusinessModules;
   /** 发行商风控：单一出票银行未到期敞口上限（USD，Counterparty Exposure Limit） */
   creditLimitUsd?: number;
   /** 发行商风控：当前已占用的未到期敞口（USD） */
@@ -651,7 +662,7 @@ export interface UnderlyingPerformance {
   performancePct: number;
   changePct: number;
   isWorstOf: boolean;
-  source: 'yahoo' | 'fallback';
+  source: 'yahoo' | 'fallback' | 'manual';
 }
 
 export interface PositionScheduleOverview {

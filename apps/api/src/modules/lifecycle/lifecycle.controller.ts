@@ -7,6 +7,26 @@ import {LifecycleService} from './lifecycle.service';
 export class LifecycleController {
   constructor(@Inject(LifecycleService) private readonly lifecycle: LifecycleService) {}
 
+  /** 存续持仓分页列表（须放在 :id 路由之前） */
+  @Get()
+  @RequirePermissions('lifecycle:read')
+  listPositions(
+    @SessionCtx() session: AuthenticatedSession,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+    @Query('keyword') keyword?: string,
+    @Query('status') status?: string,
+    @Query('endClientId') endClientId?: string,
+  ) {
+    return this.lifecycle.listPositions(session, {
+      page: page ? Number(page) : 1,
+      pageSize: pageSize ? Number(pageSize) : 20,
+      keyword,
+      status,
+      endClientId,
+    });
+  }
+
   @Get(':id/schedule')
   getSchedule(
     @SessionCtx() session: AuthenticatedSession,
@@ -40,8 +60,8 @@ export class LifecycleController {
   observePosition(
     @SessionCtx() session: AuthenticatedSession,
     @Param('id') id: string,
-    @Body() body: {observedPricePct: number; date: string},
+    @Body() body: {observedPricePct: number; date: string; sourceRef?: string; periodHighPct?: number},
   ) {
-    return this.lifecycle.recordObservation(session, id, body.observedPricePct, body.date);
+    return this.lifecycle.recordObservation(session, id, body.observedPricePct, body.date, body.sourceRef, body.periodHighPct);
   }
 }

@@ -1,15 +1,12 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   Inject,
   Injectable,
-  Logger,
   NotFoundException,
-  OnModuleDestroy,
-  OnModuleInit,
 } from '@nestjs/common';
 import {
-  type ActiveSession,
   evaluateLifecycleObservation,
   extractPositionMarkets,
   generateObservationSchedule,
@@ -26,11 +23,10 @@ import {mapPosition} from '../../common/mappers';
 import {requireSide, type AuthenticatedSession} from '../../common/session';
 import {PrismaService} from '../../infra/prisma.service';
 import {MarketService} from '../market/market.service';
+import {isIsoDate, useDemoSettlement} from '../order/settlement-evidence';
 
 @Injectable()
-export class LifecycleService implements OnModuleInit, OnModuleDestroy {
-  private readonly logger = new Logger(LifecycleService.name);
-  private schedulerTimer: ReturnType<typeof setInterval> | null = null;
+export class LifecycleService {
 
   constructor(
     @Inject(PrismaService) private readonly prisma: PrismaService,
@@ -38,38 +34,117 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
     @Inject(MarketService) private readonly market: MarketService,
   ) {}
 
-  onModuleInit() {
-    // 生产/开发环境下启动后台定时巡检（每 15 分钟巡检一次到期观察日；测试环境不启定时器）
-    if (process.env.NODE_ENV === 'test' || process.env.VITEST) return;
-    this.schedulerTimer = setInterval(() => {
-      void this.autoEvaluateDuePositionsSilent();
-    }, 15 * 60_000);
-  }
-
-  onModuleDestroy() {
-    if (this.schedulerTimer) {
-      clearInterval(this.schedulerTimer);
-      this.schedulerTimer = null;
+  /** 服务端分页检索存续持仓（含事件），替代 bootstrap 全量拉取 */
+  async listPositions(
+    session: AuthenticatedSession,
+    filters: {
+      page?: number;
+      pageSize?: number;
+      keyword?: string;
+      status?: string;
+      endClientId?: string;
+    } = {},
+  ) {
+    const {user} = session;
+    if (!user || !['buyer', 'desk', 'issuer'].includes(user.side)) {
+      throw new ForbiddenException('无权查看存续持仓');
     }
-  }
 
-  private async autoEvaluateDuePositionsSilent() {
-    try {
-      const today = new Date().toISOString().slice(0, 10);
-      const rows = await this.prisma.lifecyclePosition.findMany({
-        where: {status: 'active'},
+    const where: Record<string, unknown> = {};
+    if (user.side === 'buyer') where.buyerOrgId = user.orgId;
+    if (user.side === 'issuer') where.calcAgentOrgId = user.orgId;
+    if (filters.endClientId) where.endClientId = filters.endClientId;
+    if (filters.status && filters.status !== 'all') {
+      if (filters.status === 'active') where.status = 'active';
+      else if (filters.status === 'closed') where.status = {not: 'active'};
+      else if (filters.status === 'knocked_out') where.status = 'knocked_out';
+      else if (filters.status === 'ki') where.kiTriggered = true;
+      else where.status = filters.status;
+    }
+
+    const [rows, clientRows] = await Promise.all([
+      this.prisma.lifecyclePosition.findMany({
+        where,
         include: {events: true},
+        orderBy: {seq: 'desc'},
+        take: 5000,
+      }),
+      user.side === 'buyer'
+        ? this.prisma.endClient.findMany({
+            where: {buyerOrgId: user.orgId},
+            select: {id: true, advisorUserId: true},
+          })
+        : Promise.resolve([] as Array<{id: string; advisorUserId: string | null}>),
+    ]);
+
+    const coveredSet = new Set(user.coveredOrgIds || []);
+    const linkedEcId = user.linkedEndClientId || '';
+    const allowedClientIds = new Set(
+      user.dataScope === 'self'
+        ? clientRows.filter((c) => !c.advisorUserId || c.advisorUserId === user.id).map((c) => c.id)
+        : clientRows.map((c) => c.id),
+    );
+    const kw = (filters.keyword || '').trim().toLowerCase();
+
+    let items = rows
+      .map((p) => projectPositionForSession(mapPosition(p), session))
+      .filter((p): p is LifecyclePosition => p !== null)
+      .filter((p) => {
+        if (user.side === 'buyer' && linkedEcId) return p.endClientId === linkedEcId;
+        if (user.side === 'buyer' && user.dataScope === 'self') {
+          if (!p.endClientId) return !p.createdByUserId || p.createdByUserId === user.id;
+          return allowedClientIds.has(p.endClientId);
+        }
+        if (user.side === 'desk' && user.dataScope === 'covered_orgs') {
+          return coveredSet.has(p.buyerOrgId);
+        }
+        return true;
       });
-      for (const row of rows) {
-        const pos = mapPosition(row);
-        const schedule = generateObservationSchedule(pos, today);
-        const hasDue = schedule.some((s) => s.status === 'due');
-        if (!hasDue) continue;
-        await this.evaluateSinglePositionInternal(pos, {asOfDate: today, forceNextPeriod: false});
-      }
-    } catch (err) {
-      this.logger.warn(`Auto lifecycle batch check skipped: ${err instanceof Error ? err.message : String(err)}`);
+
+    if (kw) {
+      items = items.filter((p) => {
+        const hay = [
+          p.code,
+          p.isin,
+          p.valoren,
+          p.productName,
+          p.productCode,
+          p.underlying,
+          p.buyerOrgName,
+          p.endClientName,
+          p.custodianName,
+          p.calcAgentName,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(kw);
+      });
     }
+
+    const stats = {
+      total: items.length,
+      active: items.filter((p) => p.status === 'active').length,
+      closed: items.filter((p) => p.status !== 'active').length,
+      knockedOut: items.filter((p) => p.status === 'knocked_out').length,
+      ki: items.filter((p) => p.kiTriggered).length,
+      notional: items.reduce((sum, p) => sum + (p.notional || 0), 0),
+    };
+
+    const page = Math.max(1, Number(filters.page) || 1);
+    const pageSize = Math.min(200, Math.max(1, Number(filters.pageSize) || 20));
+    const total = items.length;
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const start = (page - 1) * pageSize;
+
+    return {
+      items: items.slice(start, start + pageSize),
+      total,
+      page,
+      pageSize,
+      totalPages,
+      stats,
+    };
   }
 
   private parseInitialPrices(pos: LifecyclePosition): Record<string, number> {
@@ -169,34 +244,6 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
     const today = asOfDate || new Date().toISOString().slice(0, 10);
     const markets = extractPositionMarkets(pos.underlying);
     const schedule = generateObservationSchedule(pos, today);
-    // 若订单在 Final TS 环节确认了官方观察日历，覆盖对应期次的观察日
-    if (pos.terms?.officialSchedule) {
-      try {
-        const overrides = JSON.parse(String(pos.terms.officialSchedule)) as Array<{
-          period: number;
-          adjustedDate: string;
-          koPct?: number;
-          note?: string;
-        }>;
-        if (Array.isArray(overrides)) {
-          const map = new Map(overrides.map((o) => [Number(o.period), o]));
-          for (const item of schedule) {
-            const ov = map.get(item.period);
-            if (ov?.adjustedDate) {
-              item.adjustedDate = ov.adjustedDate;
-              if (ov.koPct != null && Number.isFinite(Number(ov.koPct))) {
-                item.effectiveKoPct = Number(ov.koPct);
-              }
-              if (ov.note) {
-                item.shiftedReason = item.shiftedReason ? `${item.shiftedReason}；${ov.note}` : ov.note;
-              }
-            }
-          }
-        }
-      } catch {
-        // ignore malformed override
-      }
-    }
     const {underlyings, worstOf} = await this.computeUnderlyingPerformances(pos);
 
     return {
@@ -211,47 +258,10 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
     };
   }
 
-  private async persistUpdatedPosition(posId: string, prevEvents: Array<{id: string}>, next: LifecyclePosition) {
-    const existingIds = new Set(prevEvents.map((e) => e.id));
-    const newEvents = next.events.filter((e) => !existingIds.has(e.id));
-
-    await this.prisma.$transaction(async (tx) => {
-      await tx.lifecyclePosition.update({
-        where: {id: posId},
-        data: {
-          currentPeriod: next.currentPeriod,
-          kiTriggered: next.kiTriggered,
-          missedPeriods: next.missedPeriods,
-          accruedCouponAmount: next.accruedCouponAmount,
-          paidCouponAmount: next.paidCouponAmount,
-          accumulatedShares: next.accumulatedShares,
-          nextObservationDate: next.nextObservationDate,
-          status: next.status,
-        },
-      });
-      for (const ev of newEvents) {
-        await tx.lifecycleEvent.create({
-          data: {
-            id: ev.id,
-            positionId: posId,
-            date: ev.date,
-            type: ev.type,
-            observedPrice: ev.observedPrice,
-            summary: ev.summary,
-            cashAmount: ev.cashAmount,
-            sharesCount: ev.sharesCount ?? null,
-            verifiedByCalcAgent: ev.verifiedByCalcAgent,
-          },
-        });
-      }
-    });
-    return newEvents;
-  }
-
   private async evaluateSinglePositionInternal(
     pos: LifecyclePosition,
     options: {asOfDate: string; forceNextPeriod: boolean; spotOverrides?: Record<string, number>},
-  ): Promise<{updatedPos: LifecyclePosition; generatedCount: number; worstOf?: UnderlyingPerformance}> {
+  ): Promise<{updatedPos: LifecyclePosition; generatedCount: number; missingDate?: string; worstOf?: UnderlyingPerformance}> {
     if (pos.status !== 'active') {
       return {updatedPos: pos, generatedCount: 0};
     }
@@ -265,60 +275,43 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
       return {updatedPos: pos, generatedCount: 0};
     }
 
-    const {worstOf} = await this.computeUnderlyingPerformances(pos, options.spotOverrides);
     const savedInitials = this.parseInitialPrices(pos);
     const parsedUnderlyings = parseUnderlyings(pos.underlying);
-
     let working = pos;
     let totalGenerated = 0;
+    let worstOf: UnderlyingPerformance | undefined;
 
     for (const slot of targetPeriods) {
       if (working.status !== 'active') break;
-
-      // 计算该观察日各标的相对表现，取 Worst-of（若传了 spotOverrides 直接使用，否则按历史/最新收盘）
-      let worstPerf = worstOf?.performancePct ?? 100;
-      let worstSym = worstOf?.symbol ?? parsedUnderlyings[0]?.code ?? 'NVDA.US';
-      let worstSpot = worstOf?.spotPrice ?? working.initialPrice;
-      let periodHighPerf: number | undefined;
-
-      if (!options.spotOverrides && slot.adjustedDate <= options.asOfDate) {
-        const perfs = await Promise.all(
-          parsedUnderlyings.map(async (u, idx) => {
-            const std = this.market.toStandardSymbol(u.code);
-            const bar = await this.market.getHistoricalBar(std, slot.adjustedDate);
-            const init =
-              savedInitials[std] ??
-              (idx === 0 && working.initialPrice && working.initialPrice !== 100
-                ? working.initialPrice
-                : u.defaultSpotPrice || bar.close);
-            return {
-              symbol: std,
-              spot: bar.close,
-              perf: init > 0 ? round2((bar.close / init) * 100) : 100,
-              highPerf: init > 0 ? round2((bar.periodHigh / init) * 100) : 100,
-            };
-          }),
-        );
-        if (perfs.length) {
-          perfs.sort((a, b) => a.perf - b.perf);
-          worstPerf = perfs[0].perf;
-          worstSym = perfs[0].symbol;
-          worstSpot = perfs[0].spot;
-          periodHighPerf = Math.min(...perfs.map((p) => p.highPerf));
-        }
+      const inputs = await Promise.all(parsedUnderlyings.map(async (u, index) => {
+        const symbol = this.market.toStandardSymbol(u.code);
+        const initialPrice = savedInitials[symbol] ?? (index === 0 ? pos.initialPrice : undefined);
+        const override = options.spotOverrides?.[symbol];
+        const bar = options.spotOverrides ? null : await this.market.getHistoricalBar(symbol, slot.adjustedDate);
+        const spotPrice = override ?? bar?.close;
+        if (initialPrice == null || !Number.isFinite(initialPrice) || initialPrice <= 0 ||
+            spotPrice == null || !Number.isFinite(spotPrice) || spotPrice < 0) return null;
+        const performancePct = round2((spotPrice / initialPrice) * 100);
+        return {symbol, name: symbol, market: u.market, currency: u.quoteCurrency,
+          changePct: 0, initialPrice, spotPrice, performancePct,
+          highPerf: bar ? round2((bar.periodHigh / initialPrice) * 100) : performancePct};
+      }));
+      if (!inputs.length || inputs.some((item) => item == null)) {
+        return {updatedPos: working, generatedCount: totalGenerated, missingDate: slot.adjustedDate, worstOf};
       }
-
-      const prevEvents = working.events;
+      const perfs = inputs.filter((item) => item !== null).sort((a, b) => a.performancePct - b.performancePct);
+      const worst = perfs[0];
+      worstOf = {...worst, isWorstOf: true, source: options.spotOverrides ? 'manual' : 'yahoo'};
       const next = evaluateLifecycleObservation(working, {
-        observedPricePct: worstPerf,
+        observedPricePct: worst.performancePct,
         date: slot.adjustedDate,
-        worstUnderlyingSymbol: worstSym,
-        worstUnderlyingSpot: worstSpot,
-        periodHighPct: periodHighPerf,
+        worstUnderlyingSymbol: worst.symbol,
+        worstUnderlyingSpot: worst.spotPrice,
+        periodHighPct: Math.min(...perfs.map((p) => p.highPerf)),
+        officialSlot: slot,
         verifiedByCalcAgent: false,
       });
-      const createdEvents = await this.persistUpdatedPosition(pos.id, prevEvents, next);
-      totalGenerated += createdEvents.length;
+      totalGenerated += next.events.length - working.events.length;
       working = next;
     }
 
@@ -336,36 +329,24 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
       include: {events: true},
     });
     if (!row) throw new NotFoundException('持仓不存在');
-    if (session.side === 'issuer' && row.calcAgentOrgId !== session.issuerOrgId) {
-      throw new ForbiddenException('非本行担任计算代理人的票据，无权操作存续');
-    }
     const pos = mapPosition(row);
+    this.assertObservationAccess(session, pos);
     if (pos.status !== 'active') {
       throw new BadRequestException('该持仓已结束存续，无需继续评估');
     }
 
     const asOfDate = options?.asOfDate || new Date().toISOString().slice(0, 10);
+    if (!isIsoDate(asOfDate)) throw new BadRequestException('试算日期无效');
     const result = await this.evaluateSinglePositionInternal(pos, {
       asOfDate,
       forceNextPeriod: options?.forceNextPeriod ?? true,
       spotOverrides: options?.spotOverrides,
     });
 
-    await this.audit.log(
-      session,
-      'LIFECYCLE_MARKET_EVAL',
-      'position',
-      posId,
-      `asOf=${asOfDate}, events=+${result.generatedCount}, status=${result.updatedPos.status}`,
-    );
-
-    const updated = await this.prisma.lifecyclePosition.findUnique({
-      where: {id: posId},
-      include: {events: true},
-    });
     return {
-      position: projectPositionForSession(mapPosition(updated!), session),
+      position: projectPositionForSession(result.updatedPos, session),
       generatedEventsCount: result.generatedCount,
+      missingDate: result.missingDate,
       worstOf: result.worstOf,
     };
   }
@@ -373,13 +354,15 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
   async runBatchMarketEvaluation(session: AuthenticatedSession, asOfDate?: string) {
     requireSide(session, 'desk');
     const today = asOfDate || new Date().toISOString().slice(0, 10);
+    if (!isIsoDate(today)) throw new BadRequestException('试算日期无效');
     const rows = await this.prisma.lifecyclePosition.findMany({
-      where: {status: 'active'},
+      where: {status: 'active', ...(session.user.dataScope === 'covered_orgs' ? {buyerOrgId: {in: session.user.coveredOrgIds || []}} : {})},
       include: {events: true},
     });
 
     let evaluatedPositions = 0;
     let generatedEventsCount = 0;
+    let missingDataCount = 0;
     const details: Array<{positionId: string; code: string; generated: number; status: string}> = [];
 
     for (const row of rows) {
@@ -388,6 +371,7 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
         asOfDate: today,
         forceNextPeriod: false,
       });
+      if (res.missingDate) missingDataCount += 1;
       if (res.generatedCount > 0) {
         evaluatedPositions += 1;
         generatedEventsCount += res.generatedCount;
@@ -400,42 +384,102 @@ export class LifecycleService implements OnModuleInit, OnModuleDestroy {
       }
     }
 
-    await this.audit.log(
-      session,
-      'LIFECYCLE_BATCH_EVAL',
-      'system',
-      'lifecycle',
-      `asOf=${today}, scanned=${rows.length}, evaluated=${evaluatedPositions}, events=+${generatedEventsCount}`,
-    );
-
     return {
       asOfDate: today,
       scannedActiveCount: rows.length,
       evaluatedPositions,
       generatedEventsCount,
+      missingDataCount,
       details,
     };
   }
 
-  async recordObservation(session: ActiveSession, posId: string, observedPricePct: number, date: string) {
+  async recordObservation(session: AuthenticatedSession, posId: string, observedPricePct: number, date: string, reference?: string, periodHighPct?: number) {
     requireSide(session, 'desk', 'issuer');
+    const demo = useDemoSettlement();
+    const today = new Date().toISOString().slice(0, 10);
+    if (!isIsoDate(date) || (!demo && date > today)) throw new BadRequestException('观察日期无效或尚未到期');
+    if (!Number.isFinite(observedPricePct) || observedPricePct < 0 ||
+        (periodHighPct != null && (!Number.isFinite(periodHighPct) || periodHighPct < observedPricePct))) {
+      throw new BadRequestException('观察水平须为非负数，期内最高水平不能低于收盘水平');
+    }
+    const sourceRef = typeof reference === 'string' ? reference.trim() : '';
+    if ((!demo && !sourceRef) || sourceRef.length > 500) throw new BadRequestException('请提供不超过 500 字的计算代理回执来源');
     const row = await this.prisma.lifecyclePosition.findUnique({
       where: {id: posId},
       include: {events: true},
     });
     if (!row) throw new NotFoundException('持仓不存在');
-    if (session.side === 'issuer' && row.calcAgentOrgId !== session.issuerOrgId) {
-      throw new ForbiddenException('非本行担任计算代理人的票据，无权操作存续');
+    const pos = mapPosition(row);
+    this.assertObservationAccess(session, pos);
+    const getReceipt = () => this.prisma.positionObservation.findUnique({where: {positionId_date: {positionId: posId, date}}});
+    const assertSameReceipt = (receipt: {observedPricePct: number; sourceRef: string; periodHighPct: number | null}) => {
+      if (receipt.observedPricePct !== observedPricePct || receipt.sourceRef !== sourceRef ||
+          receipt.periodHighPct !== (periodHighPct ?? null)) {
+        throw new ConflictException('该观察日已入账，不可覆盖原回执');
+      }
+    };
+    const receipt = await getReceipt();
+    if (receipt) {
+      assertSameReceipt(receipt);
+      const current = await this.prisma.lifecyclePosition.findUniqueOrThrow({where: {id: posId}, include: {events: true}});
+      return projectPositionForSession(mapPosition(current), session);
     }
+    if (pos.status !== 'active') throw new BadRequestException('该持仓已结束存续');
+    const slot = generateObservationSchedule(pos, today).find((item) => item.period === pos.currentPeriod + 1);
+    if (!demo && (!slot || slot.adjustedDate !== date || slot.status !== 'due')) {
+      throw new BadRequestException('只可按下一期已到期的观察日录入');
+    }
+    if (!demo && String(pos.terms?.koType || '').includes('Memory') && periodHighPct == null) {
+      throw new BadRequestException('该票据需要录入计算代理确认的期内最高水平');
+    }
+    const next = !demo || slot?.adjustedDate === date
+      ? evaluateLifecycleObservation(pos, {observedPricePct, date, periodHighPct, officialSlot: slot, verifiedByCalcAgent: true})
+      : simulateNextObservation(pos, observedPricePct, date);
+    try {
+      await this.prisma.$transaction(async (tx) => {
+        const claimed = await tx.lifecyclePosition.updateMany({
+          where: {id: posId, revision: row.revision, status: 'active'},
+          data: {
+            revision: {increment: 1},
+            currentPeriod: next.currentPeriod,
+            kiTriggered: next.kiTriggered,
+            missedPeriods: next.missedPeriods,
+            accruedCouponAmount: next.accruedCouponAmount,
+            paidCouponAmount: next.paidCouponAmount,
+            accumulatedShares: next.accumulatedShares,
+            nextObservationDate: next.nextObservationDate,
+            status: next.status,
+          },
+        });
+        if (claimed.count !== 1) throw new ConflictException('持仓已更新，请刷新后重试');
+        await tx.positionObservation.create({
+          data: {positionId: posId, period: next.currentPeriod, date, observedPricePct, sourceRef, periodHighPct},
+        });
+        const oldIds = new Set(row.events.map((event) => event.id));
+        const events = next.events.filter((event) => !oldIds.has(event.id));
+        if (events.length) await tx.lifecycleEvent.createMany({
+          data: events.map((event) => ({...event, positionId: posId})),
+        });
+        await this.audit.record(tx, session, 'LIFECYCLE_OBS', 'position', posId,
+          `period=${next.currentPeriod} date=${date} obs=${observedPricePct}% status=${next.status} ref=${sourceRef || 'demo'}`);
+      });
+      return projectPositionForSession(next, session);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const concurrent = await getReceipt();
+      if (!concurrent) throw error;
+      assertSameReceipt(concurrent);
+      const current = await this.prisma.lifecyclePosition.findUniqueOrThrow({where: {id: posId}, include: {events: true}});
+      return projectPositionForSession(mapPosition(current), session);
+    }
+  }
 
-    const next = simulateNextObservation(mapPosition(row), observedPricePct, date);
-    await this.persistUpdatedPosition(posId, row.events, next);
-
-    await this.audit.log(session, 'LIFECYCLE_OBS', 'position', posId, `obs=${observedPricePct}% -> ${next.status}`);
-    const updated = await this.prisma.lifecyclePosition.findUnique({
-      where: {id: posId},
-      include: {events: true},
-    });
-    return projectPositionForSession(mapPosition(updated!), session);
+  private assertObservationAccess(session: AuthenticatedSession, position: LifecyclePosition) {
+    if ((session.side === 'issuer' && position.calcAgentOrgId !== session.issuerOrgId) ||
+        (session.side === 'desk' && session.user.dataScope === 'covered_orgs' &&
+          !session.user.coveredOrgIds?.includes(position.buyerOrgId))) {
+      throw new ForbiddenException('无权操作该持仓的存续记录');
+    }
   }
 }

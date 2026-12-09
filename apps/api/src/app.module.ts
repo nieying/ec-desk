@@ -6,6 +6,7 @@ import {InfraModule} from './infra/infra.module';
 import {AuthModule} from './modules/auth/auth.module';
 import {CatalogModule} from './modules/catalog/catalog.module';
 import {ExportModule} from './modules/export/export.module';
+import {FinanceModule} from './modules/finance/finance.module';
 import {LifecycleModule} from './modules/lifecycle/lifecycle.module';
 import {MarketModule} from './modules/market/market.module';
 import {MarketplaceModule} from './modules/marketplace/marketplace.module';
@@ -29,6 +30,7 @@ import {UsersModule} from './modules/users/users.module';
     OrderModule,
     LifecycleModule,
     ExportModule,
+    FinanceModule,
   ],
   providers: [
     {provide: APP_GUARD, useClass: JwtAuthGuard},

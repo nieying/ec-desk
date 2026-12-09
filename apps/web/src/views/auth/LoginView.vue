@@ -193,10 +193,20 @@
 
         <!-- 仅本地开发模式（import.meta.env.DEV）可见，vite build 生产包自动剔除 -->
         <details v-if="isDev" class="dev-accounts">
-          <summary>本地开发测试账号一键填入（仅 DEV 模式可见）</summary>
+          <summary>本地开发调试（仅 DEV 模式可见）</summary>
           <p class="hint" style="margin: 6px 0 8px">
             所有预置测试账号初始密码均为 <code class="mono">EasyConnect#2026</code>
           </p>
+          <div class="dev-doc-links">
+            <a class="dev-doc-link" href="/docs/index.html" target="_blank" rel="noopener">
+              <strong>知识库</strong>
+              <span>业务事实：角色 / 询价 / 订单 / 存续</span>
+            </a>
+            <a class="dev-doc-link" href="/docs/design/01-architecture.html" target="_blank" rel="noopener">
+              <strong>设计文档</strong>
+              <span>工作台架构 · 数据与实时</span>
+            </a>
+          </div>
           <div class="dev-account-grid">
             <button
               v-for="acc in devAccounts"
@@ -912,6 +922,39 @@ html.dark .login-submit {
   color: var(--ink);
 }
 
+.dev-doc-links {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+  margin: 0 0 10px;
+}
+
+.dev-doc-link {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--card);
+  color: var(--ink);
+  text-decoration: none;
+  font-size: 11.5px;
+  transition: border-color 0.15s ease, background-color 0.15s ease, transform 0.12s ease;
+}
+
+.dev-doc-link:hover {
+  border-color: var(--teal);
+  background: var(--teal-soft);
+  transform: translateY(-1px);
+}
+
+.dev-doc-link span {
+  font-size: 10.5px;
+  color: var(--muted);
+  line-height: 1.35;
+}
+
 .dev-account-grid {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -988,6 +1031,7 @@ html.dark .login-submit {
   .login-card {
     padding: 22px 18px;
   }
+  .dev-doc-links,
   .dev-account-grid {
     grid-template-columns: 1fr;
   }

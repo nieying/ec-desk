@@ -1,4 +1,5 @@
-import type {Side} from './types';
+import type {OrgRoleType, Side} from './types';
+import {orgCanAccessBuyerRoute, type BuyerBusinessModules} from './buyerModules';
 
 export type Permission =
   | 'rfq:read'
@@ -419,11 +420,19 @@ export function hasAnyPermission(
   return perms.some((p) => user.permissions.includes(p));
 }
 
-export function defaultHomeRouteForUser(user: Pick<AuthUser, 'side' | 'permissions'>): string {
+export function defaultHomeRouteForUser(
+  user: Pick<AuthUser, 'side' | 'permissions'> & Partial<Pick<AuthUser, 'canViewInternalPrice'>>,
+  orgModules?: {roleType?: OrgRoleType; buyerBusinessModules?: BuyerBusinessModules} | null,
+): string {
   if (user.side === 'buyer') {
-    if (hasPermission(user, 'rfq:read')) return '/buyer/rfq';
-    if (hasPermission(user, 'order:read')) return '/buyer/orders';
-    if (hasPermission(user, 'lifecycle:read')) return '/buyer/positions';
+    const org = {
+      roleType: 'buyer' as const,
+      buyerBusinessModules: orgModules?.roleType === 'buyer' ? orgModules.buyerBusinessModules : orgModules?.buyerBusinessModules,
+    };
+    if (hasPermission(user, 'rfq:read') && orgCanAccessBuyerRoute(org, '/buyer/rfq')) return '/buyer/rfq';
+    if (hasPermission(user, 'order:read') && orgCanAccessBuyerRoute(org, '/buyer/orders')) return '/buyer/orders';
+    if (hasPermission(user, 'lifecycle:read') && orgCanAccessBuyerRoute(org, '/buyer/positions')) return '/buyer/positions';
+    if (hasPermission(user, 'marketplace:read') && orgCanAccessBuyerRoute(org, '/buyer/marketplace')) return '/buyer/marketplace';
     if (hasPermission(user, 'user:read')) return '/admin/users';
     return '/buyer/clients';
   }
@@ -431,10 +440,11 @@ export function defaultHomeRouteForUser(user: Pick<AuthUser, 'side' | 'permissio
     if (hasPermission(user, 'rfq:read')) return '/desk/rfq';
     if (hasPermission(user, 'order:read')) return '/desk/orders';
     if (hasPermission(user, 'lifecycle:read')) return '/desk/lifecycle';
-    if (hasPermission(user, 'finance:read')) return '/desk/revenue';
+    if (user.canViewInternalPrice && hasPermission(user, 'finance:read')) return '/desk/revenue';
     if (hasPermission(user, 'catalog:read')) return '/params';
     if (hasPermission(user, 'user:read')) return '/admin/users';
-    return '/desk/orgs';
+    if (hasAnyPermission(user, ['org:read', 'org:manage'])) return '/desk/orgs';
+    return '/security';
   }
   // issuer
   if (hasPermission(user, 'rfq:read')) return '/issuer/rfq';

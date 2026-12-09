@@ -166,7 +166,7 @@
                     :data-testid="`btn-eval-market-${pos.id}`"
                     @click="emit('eval-market', pos.id)"
                   >
-                    {{ evalLoading?.[pos.id] ? '评估中…' : '行情评估' }}
+                    {{ evalLoading?.[pos.id] ? '试算中…' : '行情试算' }}
                   </button>
                   <button
                     class="ghost btn-xs"
@@ -211,7 +211,7 @@
                     >
                       <span class="pos-obs-label">官方观察：</span>
                       <el-input
-                        v-model.number="obsLevels[pos.id]"
+                        v-model="obsLevels[pos.id]"
                         type="number"
                         step="0.5"
                         size="small"
@@ -224,11 +224,17 @@
                         style="width: 112px"
                         placeholder="YYYY-MM-DD"
                       />
+                      <el-input v-model="obsRefs[pos.id]" size="small" style="width: 160px" placeholder="计算代理回执来源" />
+                      <el-input
+                        v-if="String(pos.terms?.koType || '').includes('Memory')"
+                        v-model="obsHighs[pos.id]" type="number" size="small" style="width: 108px" placeholder="期内最高 %"
+                      />
                       <button
                         class="teal-btn btn-xs"
                         type="button"
                         :data-testid="role === 'issuer' ? 'btn-issuer-observe' : 'btn-record-obs'"
-                        @click="submitObs(pos.id)"
+                        :disabled="!canSubmitObs(pos)"
+                        @click="submitObs(pos)"
                       >
                         {{ role === 'issuer' ? '确认官方水平' : '记录观察' }}
                       </button>
@@ -238,7 +244,7 @@
                         type="button"
                         @click="emit('eval-market', pos.id)"
                       >
-                        按行情评估
+                        行情试算
                       </button>
                     </div>
                   </div>
@@ -363,7 +369,7 @@
               :data-testid="`btn-eval-market-${pos.id}`"
               @click="emit('eval-market', pos.id)"
             >
-              {{ evalLoading?.[pos.id] ? '评估中…' : '行情评估' }}
+              {{ evalLoading?.[pos.id] ? '试算中…' : '行情试算' }}
             </button>
             <button
               class="ghost btn-xs"
@@ -387,7 +393,7 @@
         <div v-if="expandedIds.includes(pos.id)" class="pos-card-expand">
           <div v-if="canObserve && pos.status === 'active'" class="pos-obs-entry" style="margin-bottom: 10px">
             <el-input
-              v-model.number="obsLevels[pos.id]"
+              v-model="obsLevels[pos.id]"
               type="number"
               step="0.5"
               size="small"
@@ -400,11 +406,17 @@
               style="width: 110px"
               placeholder="YYYY-MM-DD"
             />
+            <el-input v-model="obsRefs[pos.id]" size="small" style="width: 160px" placeholder="计算代理回执来源" />
+            <el-input
+              v-if="String(pos.terms?.koType || '').includes('Memory')"
+              v-model="obsHighs[pos.id]" type="number" size="small" style="width: 108px" placeholder="期内最高 %"
+            />
             <button
               class="teal-btn btn-xs"
               type="button"
               :data-testid="role === 'issuer' ? 'btn-issuer-observe' : 'btn-record-obs'"
-              @click="submitObs(pos.id)"
+              :disabled="!canSubmitObs(pos)"
+              @click="submitObs(pos)"
             >
               {{ role === 'issuer' ? '确认官方水平' : '记录观察' }}
             </button>
@@ -458,7 +470,7 @@ const props = withDefaults(
 const emit = defineEmits<{
   'open-detail': [posId: string];
   'eval-market': [posId: string];
-  'record-obs': [payload: {posId: string; level: number; date: string}];
+  'record-obs': [payload: {posId: string; level: number; date: string; sourceRef: string; periodHighPct?: number}];
 }>();
 
 const saas = useSaasStore();
@@ -469,8 +481,11 @@ const viewMode = ref<'table' | 'cards'>(
   typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table',
 );
 const expandedIds = ref<string[]>([]);
-const obsLevels = reactive<Record<string, number>>({});
+const obsLevels = reactive<Record<string, string>>({});
 const obsDates = reactive<Record<string, string>>({});
+const obsRefs = reactive<Record<string, string>>({});
+const obsHighs = reactive<Record<string, string>>({});
+const previousObservationDates = new Map<string, string>();
 
 function handleResize() {
   if (window.innerWidth < 768 && viewMode.value === 'table') {
@@ -483,10 +498,12 @@ onBeforeUnmount(() => window.removeEventListener('resize', handleResize));
 
 watchEffect(() => {
   for (const p of props.positions) {
-    if (obsLevels[p.id] == null) obsLevels[p.id] = props.role === 'issuer' ? 100.5 : 98.5;
-    if (!obsDates[p.id] || obsDates[p.id] === '已结束') {
-      obsDates[p.id] = /^\d{4}-\d{2}-\d{2}$/.test(p.nextObservationDate) ? p.nextObservationDate : '2026-12-15';
-    }
+    if (previousObservationDates.get(p.id) === p.nextObservationDate) continue;
+    previousObservationDates.set(p.id, p.nextObservationDate);
+    obsDates[p.id] = /^\d{4}-\d{2}-\d{2}$/.test(p.nextObservationDate) ? p.nextObservationDate : '';
+    obsLevels[p.id] = '';
+    obsRefs[p.id] = '';
+    obsHighs[p.id] = '';
   }
 });
 
@@ -506,11 +523,21 @@ function toggleExpand(id: string) {
   else expandedIds.value.push(id);
 }
 
-function submitObs(posId: string) {
+function canSubmitObs(pos: LifecyclePosition) {
+  const {id} = pos;
+  return Boolean(obsLevels[id]?.trim() && obsDates[id]?.trim() && obsRefs[id]?.trim() &&
+    (!String(pos.terms?.koType || '').includes('Memory') || obsHighs[id]?.trim()));
+}
+
+function submitObs(pos: LifecyclePosition) {
+  if (!canSubmitObs(pos)) return;
+  const posId = pos.id;
   emit('record-obs', {
     posId,
-    level: obsLevels[posId] ?? 100,
-    date: obsDates[posId] || '2026-12-15',
+    level: Number(obsLevels[posId]),
+    date: obsDates[posId],
+    sourceRef: obsRefs[posId].trim(),
+    periodHighPct: obsHighs[posId]?.trim() ? Number(obsHighs[posId]) : undefined,
   });
 }
 

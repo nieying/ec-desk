@@ -1,5 +1,7 @@
-import {Inject, Injectable, OnModuleInit} from '@nestjs/common';
+import {Inject, Injectable, Logger, OnModuleInit} from '@nestjs/common';
+import {Prisma} from '@prisma/client';
 import {createSaasSeed, createSeed, SYSTEM_ROLES, type DataScope, type RoleCode, type Side} from '@ec-desk/shared';
+import {assertDemoFeaturesEnabled, isDemoFeaturesEnabled} from '../../common/runtime-config';
 import {nowLabel} from '../../common/mappers';
 import {PrismaService} from '../../infra/prisma.service';
 import {hashPassword} from '../auth/crypto.util';
@@ -140,6 +142,8 @@ export const SEED_USERS: SeedUserSpec[] = [
 
 @Injectable()
 export class SeedService implements OnModuleInit {
+  private readonly logger = new Logger(SeedService.name);
+
   constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
 
   async onModuleInit() {
@@ -147,6 +151,25 @@ export class SeedService implements OnModuleInit {
       this.prisma.organization.count(),
       this.prisma.user.count(),
     ]);
+
+    // 生产且未开演示开关：禁止自动灌演示数据；空库需走受控开通流程
+    if (!isDemoFeaturesEnabled()) {
+      if (orgCount === 0) {
+        this.logger.error(
+          'Production/demo-off: database is empty — refused auto-seed. Provision orgs/users via controlled ops.',
+        );
+        return;
+      }
+      if (userCount === 0) {
+        this.logger.error(
+          'Production/demo-off: organizations exist but no users — refused auto-seed of demo accounts.',
+        );
+        return;
+      }
+      await this.syncMinimalRoles();
+      return;
+    }
+
     if (orgCount === 0) {
       await this.seedAll();
     } else if (userCount === 0) {
@@ -292,9 +315,11 @@ export class SeedService implements OnModuleInit {
   }
 
   async resetDatabase() {
+    assertDemoFeaturesEnabled('重置演示库');
     await this.prisma.$transaction([
       this.prisma.auditLog.deleteMany(),
       this.prisma.refreshSession.deleteMany(),
+      this.prisma.workspaceRevision.deleteMany(),
       this.prisma.user.deleteMany(),
       this.prisma.role.deleteMany(),
       this.prisma.lifecycleEvent.deleteMany(),
@@ -315,6 +340,7 @@ export class SeedService implements OnModuleInit {
   }
 
   async resetCatalogOnly() {
+    assertDemoFeaturesEnabled('重置产品参数目录');
     const catalog = createSeed();
     await this.prisma.$transaction(async (tx) => {
       await tx.productDef.deleteMany();
@@ -448,7 +474,12 @@ export class SeedService implements OnModuleInit {
             roleType: org.roleType,
             buyerType: org.buyerType ?? null,
             dailyRfqLimit: org.dailyRfqLimit ?? null,
+            orderApprovalEnabled: org.roleType === 'buyer' ? org.orderApprovalEnabled !== false : true,
             approvalThresholdUsd: org.approvalThresholdUsd ?? null,
+            buyerBusinessModules:
+              org.roleType === 'buyer' && org.buyerBusinessModules
+                ? (org.buyerBusinessModules as unknown as Prisma.InputJsonValue)
+                : Prisma.DbNull,
             creditLimitUsd: org.creditLimitUsd ?? null,
             usedCreditUsd: org.usedCreditUsd ?? null,
             creditRating: org.creditRating ?? null,

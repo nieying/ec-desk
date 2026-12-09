@@ -13,8 +13,11 @@ model Organization {
   shortCode            String?
   roleType             String
   buyerType            String?
-  dailyRfqLimit        Int?
-  approvalThresholdUsd Float?
+  dailyRfqLimit         Int?
+  orderApprovalEnabled  Boolean  @default(true)
+  approvalThresholdUsd  Float?
+  /** 买方业务模块+子功能开通；null = 全开。结构见 shared BuyerBusinessModules */
+  buyerBusinessModules  Json?
   creditLimitUsd       Float?
   usedCreditUsd        Float?
   creditRating         String?
@@ -29,12 +32,19 @@ model Organization {
   allowedIssuers       Json?
   contactEmail         String
   status               String
+  users                User[]
+  endClients           EndClient[]
+  contracts            OrgContract[]
+
+  @@index([roleType, status])
+  @@index([shortCode])
 }
 
 model OrgContract {
-  id              String  @id
-  code            String  @unique
+  id              String       @id
+  code            String       @unique
   orgId           String
+  org             Organization @relation(fields: [orgId], references: [id])
   orgName         String
   name            String
   mode            String
@@ -42,21 +52,25 @@ model OrgContract {
   issuerOrgIds    Json
   productCodes    Json
   custodianOrgIds Json
-  defaultUfBps    Int     @default(0)
-  allowQuote      Boolean @default(true)
-  allowOrder      Boolean @default(true)
+  defaultUfBps    Int          @default(0)
+  allowQuote      Boolean      @default(true)
+  allowOrder      Boolean      @default(true)
   channelAccount  String?
-  lastLookEnabled Boolean @default(true)
+  lastLookEnabled Boolean      @default(true)
   effectiveDate   String
-  status          String  @default("active")
+  status          String       @default("active")
   updatedBy       String?
   updatedAt       String
-  seq             Int     @default(autoincrement())
+  seq             Int          @default(autoincrement())
+
+  @@index([orgId, status, seq])
+  @@index([mode, status])
 }
 
 model EndClient {
-  id               String  @id
+  id               String       @id
   buyerOrgId       String
+  buyerOrg         Organization @relation(fields: [buyerOrgId], references: [id])
   name             String
   clientType       String
   riskLevel        String
@@ -67,6 +81,9 @@ model EndClient {
   advisorName      String
   ibOrgId          String?
   ibRebateBps      Int?
+
+  @@index([buyerOrgId])
+  @@index([advisorUserId])
 }
 
 model Role {
@@ -87,6 +104,7 @@ model User {
   passwordHash        String
   displayName         String
   orgId               String
+  org                 Organization     @relation(fields: [orgId], references: [id])
   side                String
   roleCode            String
   role                Role             @relation(fields: [roleCode], references: [code])
@@ -102,6 +120,9 @@ model User {
   lastLoginAt         String?
   createdAt           String
   refreshSessions     RefreshSession[]
+
+  @@index([orgId, side, status])
+  @@index([roleCode])
 }
 
 model RefreshSession {
@@ -114,6 +135,21 @@ model RefreshSession {
   expiresAt DateTime
   revokedAt DateTime?
   createdAt String
+  liveTickets WorkspaceTicket[]
+}
+
+model WorkspaceTicket {
+  hash      String         @id
+  sessionId String
+  session   RefreshSession @relation(fields: [sessionId], references: [id], onDelete: Cascade)
+  expiresAt DateTime
+
+  @@index([expiresAt])
+}
+
+model WorkspaceRevision {
+  key      String @id
+  revision BigInt @default(1)
 }
 
 model ParamAtom {
@@ -164,6 +200,9 @@ model RfqRequest {
   contractMode      String?
   notional          Float
   currency          String
+  /** 从 terms.underlying 提升的可检索列（C2） */
+  underlying        String?
+  termsSchemaVersion Int          @default(1)
   terms             Json
   status            String
   claimedByDesk     String?
@@ -175,6 +214,7 @@ model RfqRequest {
   @@index([buyerOrgId, status, seq])
   @@index([productCode, seq])
   @@index([createdAt])
+  @@index([underlying])
 }
 
 model IssuerQuote {
@@ -195,6 +235,9 @@ model IssuerQuote {
   rejectReason  String?
   validUntil    String?
   updatedAt     String
+
+  @@index([rfqId, status])
+  @@index([issuerOrgId, status])
 }
 
 model DailyQuote {
@@ -214,6 +257,9 @@ model DailyQuote {
   clientPrice Float
   published   Boolean
   validDate   String
+
+  @@index([published, validDate])
+  @@index([issuerOrgId])
 }
 
 model MarketplaceListing {
@@ -240,6 +286,9 @@ model MarketplaceListing {
   createdAt       String
   seq             Int         @default(autoincrement())
   joins           JoinOrder[]
+
+  @@index([status, seq])
+  @@index([issuerOrgId, status])
 }
 
 model JoinOrder {
@@ -310,6 +359,9 @@ model TradeOrder {
   grossMargin           Float
   ibOrgId               String?
   ibRebateBps           Int
+  /** 从 terms.underlying 提升的可检索列（C2） */
+  underlying            String?
+  termsSchemaVersion    Int     @default(1)
   terms                 Json
   isin                  String?
   valoren               String?
@@ -328,16 +380,22 @@ model TradeOrder {
   status                String
   createdAt             String
   seq                   Int     @default(autoincrement())
+  revision              Int     @default(0)
+  settlementEvidenceConfirmed Boolean @default(false)
 
   @@index([buyerOrgId, status, seq])
   @@index([issuerOrgId, status, seq])
   @@index([createdAt])
+  @@index([endClientId, status])
+  @@index([parentOrderId])
+  @@index([rfqId])
+  @@index([underlying])
 }
 
 model LifecyclePosition {
   id                  String           @id
   code                String           @unique
-  orderId             String
+  orderId             String           @unique
   isin                String
   valoren             String?
   productCode         String
@@ -375,7 +433,27 @@ model LifecyclePosition {
   nextObservationDate String
   terms               Json
   seq                 Int              @default(autoincrement())
+  revision            Int              @default(0)
   events              LifecycleEvent[]
+  observations        PositionObservation[]
+
+  @@index([buyerOrgId, status, seq])
+  @@index([calcAgentOrgId, status, seq])
+  @@index([endClientId, status])
+  @@index([kiTriggered, status])
+}
+
+model PositionObservation {
+  positionId       String
+  position         LifecyclePosition @relation(fields: [positionId], references: [id], onDelete: Cascade)
+  period           Int
+  date             String
+  observedPricePct Float
+  sourceRef        String
+  periodHighPct    Float?
+
+  @@id([positionId, period])
+  @@unique([positionId, date])
 }
 
 model LifecycleEvent {
@@ -389,6 +467,9 @@ model LifecycleEvent {
   cashAmount          Float
   sharesCount         Int?
   verifiedByCalcAgent Boolean
+
+  @@index([positionId, date])
+  @@index([type])
 }
 
 model AuditLog {
@@ -404,6 +485,11 @@ model AuditLog {
   detail      String
   ip          String?
   createdAt   String
+
+  @@index([createdAt])
+  @@index([actorOrgId, action])
+  @@index([targetType, targetId])
+  @@index([actorSide, createdAt])
 }
 
 model ExportTemplate {

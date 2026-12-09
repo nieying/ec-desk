@@ -15,6 +15,7 @@ import type {
   OrderExecutionOption,
   OrderExecutionType,
   OrderFieldChange,
+  OrderPlacedByMode,
   OrderQuantityMode,
   OrderStatus,
   OrgContract,
@@ -1119,6 +1120,53 @@ export function getOrderStatusMeta(status: OrderStatus): OrderStatusMeta {
   return ORDER_STATUS_META[status] || ORDER_STATUS_META.confirmed;
 }
 
+/** 订单状态码 → 中文文案；保留「pending_approval（超限额重审）」这类后缀说明 */
+export function formatOrderStatusLabel(status: string): string {
+  if (!status || status === '—') return status;
+  const match = status.match(/^([a-z_]+)(.*)$/i);
+  if (!match) return status;
+  const code = match[1] as OrderStatus;
+  const suffix = match[2] || '';
+  const meta = ORDER_STATUS_META[code];
+  if (!meta) return status;
+  return `${meta.label}${suffix}`;
+}
+
+/** Modification Log 字段值展示：状态 / 下单方式 / 托管状态转中文，其余原样 */
+export function formatOrderModDisplayValue(field: string, value: string): string {
+  if (!value || value === '—') return value;
+  if (field === 'status') return formatOrderStatusLabel(value);
+  if (field === 'orderType') return getOrderExecutionLabel(value as OrderExecutionType);
+  if (field === 'custodianStatus') return getCustodianStatusLabel(value as CustodianStatus);
+  return value;
+}
+
+/**
+ * 买方机构是否需要内部审批。
+ * - orderApprovalEnabled === false：一律不审批
+ * - 开启时：金额 ≥ 阈值，或 STEP_SCN，或自主下单适当性未通过
+ * - mode=threshold_only：仅看金额阈值（如提前平仓）
+ */
+export function resolveBuyerOrderNeedsApproval(input: {
+  orderApprovalEnabled?: boolean | null;
+  approvalThresholdUsd?: number | null;
+  finalNotional: number;
+  productCode?: string;
+  placedByMode?: OrderPlacedByMode;
+  suitabilityStatus?: SuitabilityStatus;
+  mode?: 'standard' | 'threshold_only';
+}): boolean {
+  if (input.orderApprovalEnabled === false) return false;
+  const threshold = input.approvalThresholdUsd ?? 1_000_000;
+  if (threshold > 0 && input.finalNotional >= threshold) return true;
+  if (input.mode === 'threshold_only') return false;
+  if (input.productCode === 'STEP_SCN') return true;
+  if (input.placedByMode === 'self_directed' && input.suitabilityStatus && input.suitabilityStatus !== 'passed') {
+    return true;
+  }
+  return false;
+}
+
 export function getCustodianStatusLabel(status?: CustodianStatus): string {
   if (status === 'sent') return '已发托管指令 · 待确认';
   if (status === 'confirmed') return '托管行已确认交割';
@@ -1323,7 +1371,12 @@ export function buildOrderFieldDiffs(
     const prevStr = prevRaw == null || prevRaw === '' ? '—' : typeof prevRaw === 'object' ? JSON.stringify(prevRaw) : String(prevRaw);
     const nextStr = nextRaw == null || nextRaw === '' ? '—' : typeof nextRaw === 'object' ? JSON.stringify(nextRaw) : String(nextRaw);
     if (prevStr !== nextStr) {
-      changes.push({field, label, oldValue: prevStr, newValue: nextStr});
+      changes.push({
+        field,
+        label,
+        oldValue: formatOrderModDisplayValue(field, prevStr),
+        newValue: formatOrderModDisplayValue(field, nextStr),
+      });
     }
   }
   return changes;

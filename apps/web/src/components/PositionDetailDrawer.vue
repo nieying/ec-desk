@@ -15,7 +15,7 @@
       </div>
       <div class="actions">
         <button
-          v-if="position.status === 'active' && auth.can('order:unwind')"
+          v-if="position.status === 'active' && canUnwind"
           class="ghost btn-sm"
           type="button"
           data-testid="btn-open-unwind-box"
@@ -31,7 +31,7 @@
           data-testid="btn-drawer-eval-market"
           @click="runMarketEval"
         >
-          {{ evaluating ? '行情评估中...' : '按最新行情评估本期' }}
+          {{ evaluating ? '试算中...' : '试算本期（不入账）' }}
         </button>
         <button class="ghost btn-sm" type="button" @click="emit('close')">关闭</button>
       </div>
@@ -237,6 +237,7 @@ import {api} from '@/api/client';
 import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
 import {useSaasStore} from '@/stores/saas';
+import {useBuyerModules} from '@/composables/useBuyerModules';
 import {buildFormattedOrderTerms, enrichPositionTerms} from '@/utils/formatTerms';
 
 const props = defineProps<{
@@ -252,6 +253,8 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const saas = useSaasStore();
 const catalog = useCatalog();
+const {hasFeature, hasModule} = useBuyerModules();
+const canUnwind = computed(() => auth.can('order:unwind') && hasModule('lifecycle') && hasFeature('lifecycle', 'unwind'));
 
 const loading = ref(false);
 const evaluating = ref(false);
@@ -340,9 +343,8 @@ async function runMarketEval() {
   evaluating.value = true;
   try {
     const res = await saas.evaluatePositionWithMarket(props.position.id, {forceNextPeriod: true});
-    ElMessage.success(`已按最新股票行情评估并生成 ${res.generatedEventsCount} 条存续事件`);
-    emit('updated');
-    await loadOverview();
+    if (res.missingDate) ElMessage.warning(`缺少 ${res.missingDate} 的观察行情，未入账`);
+    else ElMessage.info(`行情试算：预计 ${res.generatedEventsCount} 条事件，未入账`);
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '行情自动评估失败');
   } finally {

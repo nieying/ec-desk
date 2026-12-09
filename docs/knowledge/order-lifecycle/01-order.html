@@ -38,18 +38,20 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a href="../marketplace.html">Marketplace</a></li><li><a class="current" href="01-order.html">订单</a></li><li><a href="02-lifecycle.html">存续</a></li></ul></nav>
+    <nav><a class="brand" href="../../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="../01-user-roles.html">用户角色</a></li><li><a href="../02-product-parameters.html">产品参数</a></li><li><a href="../03-product-definitions.html">产品定义</a></li><li><a href="../quotation/01-background.html">询价</a></li><li><a href="../quotation/02-daily-quote.html">每日询价</a></li><li><a href="../marketplace.html">Tap-on 拼单</a></li><li><a class="current" href="01-order.html">订单</a></li><li><a href="02-lifecycle.html">存续</a></li></ul><h2>设计</h2><ul><li><a href="../../design/01-architecture.html">工作台架构</a></li><li><a href="../../design/02-data-realtime.html">数据与实时</a></li></ul></nav>
     <main><article>
       <h1>订单</h1>
-      <p>订单是买方接受某一家对客价之后的承诺。询价到释放报价为止，见 <a href="../quotation/01-background.html">询价</a>。起息之后的观察、票息、敲出和到期，见 <a href="02-lifecycle.html">存续</a>。谁能下单、谁能审批，见 <a href="../01-user-roles.html">用户角色</a>。</p>
+      <p>订单是买方接受某一家对客价之后的承诺。询价到释放报价为止，见 <a href="../quotation/01-background.html">询价</a>。晨间报价板认购见 <a href="../quotation/02-daily-quote.html">每日询价</a>；拼单成单见 <a href="../marketplace.html">Tap-on 拼单</a>。起息之后的观察、票息、敲出和到期，见 <a href="02-lifecycle.html">存续</a>。谁能下单、谁能审批，见 <a href="../01-user-roles.html">用户角色</a>。</p>
 
       <h2>从接受报价到起息（全链路状态流转）</h2>
       <pre class="mermaid">flowchart TD
   pick[买方/终端客户选中已释放对客价] --> pre[适当性校验 + Best Execution 快照 + Indicative TS]
-  pre --> approve{是否触发内部审批}
+  pre --> switch{本机构是否开通交易订单审批?}
+  switch -->|未开通| exec[委托执行 / 发行商 Last Look]
+  switch -->|已开通| approve{金额 / 复杂结构 / 适当性是否触发审批?}
   approve -->|是| gate{审批人是否通过}
   gate -->|否决| stop1[内部否决 rejected_internal]
-  gate -->|通过| exec[委托执行 / 发行商 Last Look]
+  gate -->|通过| exec
   approve -->|否| exec
   exec -->|买方盘中撤单| cancel[已撤单 cancelled]
   exec -->|拒单/未触价| stop2[发行商拒单 declined_issuer]
@@ -63,8 +65,11 @@ tr:last-child td { border-bottom: 0; }
   tsok --> cust[托管指令发送与确认 + 可选母单拆分子单]
   cust --> live[到起息日，持仓交存续 settled]</pre>
       <p>一笔询价通常落成一家发行商的一张订单。买方看见的是已经加上 UF 的对客价。下单时系统自动记录<strong>终端客户适当性检查结果</strong>与<strong>当时多家发行商比价快照（Best Execution 凭证）</strong>。</p>
+      <p><strong>交易订单审批开关</strong>挂在买方机构上：平台（分销台）创建或编辑买方机构时可开通 / 关闭。未开通时，本机构<strong>新单</strong>一律直通发行商 Last Look，不进内部审批队列；已开通时，仍按单笔名义本金阈值、Step-down SCN、自主下单适当性未通过等规则决定是否先过买方审批岗。审批阈值仅在开关打开时生效。</p>
+      <p><strong>在途与关停</strong>：已经进入 <code>pending_approval</code> 的单据按状态机走完——有审批岗位权限的人仍可批准或否决，不因后来关掉「交易订单审批」开关、或关掉业务模块里的「内部审批」子功能而卡死。分销台若要关闭上述审批相关能力（含整模块「交易订单」），系统会先检查是否仍有待审单；有则<strong>禁止关闭</strong>，须全部审批通过或否决后再改配置。新单是否进审批，只看下单当时的机构开关。</p>
       <p>发行商最后确认或限价挂单执行期间，市场若走开可重报或拒单；成交前买方可申请改限价、改规模或撤单。成交后锁定经济条款与对客价，随后进入<strong>期初定盘（Fixing）</strong>、<strong>Final Term Sheet 出具与官方观察日历核对</strong>、<strong>托管行交割指令跟踪</strong>（未发送 → 已发托管 → 托管已确认），最终在起息日沿用确认后的定盘价与日历转入存续。</p>
 
+      <p><strong>正式起息门槛：</strong>实际交易只继承已核验的逐标的定盘价、Final TS 附件和完整官方观察日历，不能拿行情、演示编号或默认值代替。起息日未到、托管未确认或凭证缺失时，保留原状态等待补录。相同订单重复提交起息只返回已建持仓。旧的未起息订单若缺凭证，需补录并重新确认 Final TS。</p>
       <h2>不依赖发行商人工登录的按合约分权扭转机制</h2>
       <p>海外实务中绝大多数投行发行商不会派人登录第三方分销 SaaS 手动点击确认按钮，因此系统以<strong>合约模式分权 + 人工代录/投行 API 双通道</strong>确保全流程零卡顿闭环：</p>
       <div class="table-wrap"><table><thead><tr><th>合约通道类型</th><th>常规执行与回执方式</th><th>谁有权推进 Last Look / 定盘与 Final TS / 起息</th><th>隔离红线</th></tr></thead><tbody>
@@ -98,13 +103,23 @@ tr:last-child td { border-bottom: 0; }
       <h2>订单从哪来（全市场场景覆盖）</h2>
       <div class="table-wrap"><table><thead><tr><th>来源 / 场景</th><th>条款与价格来源</th><th>之后怎么进存续</th></tr></thead><tbody>
         <tr><td>询价接受（机构代客 / 终端客户自主）</td><td>买方投顾或自助专业投资者接受已释放的对客价</td><td>成交定盘、确认 Final TS 与托管后，按锁定定盘价与日历起息</td></tr>
+        <tr><td>每日询价板上认购</td><td>条款与指定出票行来自已发布的晨间报价板条目，对客价已含 UF</td><td>同样走审批、Last Look、定盘与起息。见 <a href="../quotation/02-daily-quote.html">每日询价</a></td></tr>
         <tr><td>外面已经谈妥</td><td>电话或邮件里条款和价格都定了，再记进订单</td><td>同样完成定盘、Final TS 与托管后起息</td></tr>
         <tr><td>已发行票据再卖出</td><td>条款和 ISIN 来自一张已经在存续中的票据</td><td>买方买的是剩余期限，观察日接着原来的日历走</td></tr>
-        <tr><td>跟单里的一笔拼单被接受</td><td>条款来自市场上的那份跟单，对客价是这笔记下的票面价</td><td>多笔拼单各成一张订单。见 <a href="../marketplace.html">Marketplace</a></td></tr>
+        <tr><td>跟单里的一笔拼单被接受</td><td>条款来自市场上的那份跟单，对客价是这笔记下的票面价</td><td>多笔拼单各成一张订单。见 <a href="../marketplace.html">Tap-on 拼单</a></td></tr>
         <tr><td>母单拆分子单（Block Allocation）</td><td>母单统一成交拿到单一 ISIN 后，按金额拆分给多位终端客户与托管行</td><td>子单继承母单条款、定盘价与 ISIN，各自独立发托管并生成客户独立持仓</td></tr>
         <tr><td>存续提前平仓（Unwind / Bid-Back）</td><td>持仓存续中途向原发行商询二级回购价后生成卖出方向平仓单</td><td>确认回购并交割后，提前结清或减仓对应存续持仓</td></tr>
       </tbody></table></div>
       <p>成交之后，交易台不再改这张单的价格。存续运营跟踪观察日，收入岗位按这笔 UF 和返佣记账。官方敲出水平和票息金额以发行商担任的计算代理人为准。</p>
+      <p><strong>收入台账口径：</strong>只计已成交的买入订单（含已确认 Final TS 和已起息），剔除平仓和已拆分母单，子单按各自金额入账。可按成交状态、日期和币种筛选；按币种分别汇总，不换算或混加。汇总覆盖当前授权与筛选范围，不随明细翻页改变。成交日期优先使用交易日，旧数据缺交易日时以记录日期识别。</p>
+
+      <h2>订单台账怎么看</h2>
+      <ul>
+        <li><strong>服务端分页</strong>：买方、分销台、发行商三边订单列表均按页从服务端检索，支持关键词、状态（含「待审批 / Last Look」「待定盘 / TS」等业务组合筛选项）筛选，不再依赖登录时一次性灌入全量订单。</li>
+        <li><strong>指标条</strong>：顶部按业务视角汇总笔数（例如买方：全部 / 待内部审批 / Last Look·重报 / 已成交·TS·起息；分销台：流转中 / 待定盘托管 / 已起息；发行商：待 Last Look / 待定盘起息 / 已起息）。指标统计当前可见全集，切换页码不改变角标含义。</li>
+        <li><strong>待办角标</strong>：导航上「订单与审批 / 订单风控 / Last Look」等入口可显示待处理笔数；审批通过、Last Look、起息等动作后实时更新。</li>
+        <li><strong>导出</strong>：与询价相同，走自定义模板导出；字段仍受对客价 / 内部价隔离约束。</li>
+      </ul>
     </article></main>
   </div>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>

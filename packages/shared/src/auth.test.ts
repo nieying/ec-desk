@@ -129,6 +129,12 @@ describe('5 角色 SaaS 三边 RBAC 权限矩阵', () => {
     expect(defaultHomeRouteForUser({side: 'issuer', permissions: byCode('issuer_quoter').permissions})).toBe('/issuer/rfq');
   });
 
+  it('仅持有财务和内部价双重权限时才将收入台账作为分销台首页', () => {
+    expect(defaultHomeRouteForUser({side: 'desk', permissions: ['finance:read'], canViewInternalPrice: true})).toBe('/desk/revenue');
+    expect(defaultHomeRouteForUser({side: 'desk', permissions: ['finance:read'], canViewInternalPrice: false})).toBe('/security');
+    expect(defaultHomeRouteForUser({side: 'desk', permissions: ['org:read'], canViewInternalPrice: true})).toBe('/desk/orgs');
+  });
+
   it('所有内置角色权限均在 PERMISSION_CATALOG 中注册且通过 validateRoleConfig 校验', () => {
     const catalogKeys = new Set(PERMISSION_CATALOG.map((p) => p.key));
     expect(catalogKeys.size).toBe(PERMISSION_CATALOG.length);

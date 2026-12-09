@@ -24,6 +24,7 @@
           <el-option label="否决 / 拒单 / 已撤单" value="rejected" />
         </el-select>
         <button
+          v-if="canExportOrder"
           class="ghost"
           type="button"
           data-testid="btn-buyer-orders-export"
@@ -42,7 +43,7 @@
     />
 
     <!-- 加载骨架屏 -->
-    <template v-if="saas.backend.loading && !filteredOrders.length">
+    <template v-if="loadingOrders && !filteredOrders.length">
       <div class="desktop-orders-table"><TableSkeleton mode="table" :rows="6" :cols="6" /></div>
       <div class="mobile-orders-cards"><TableSkeleton mode="cards" :rows="4" /></div>
     </template>
@@ -169,7 +170,7 @@
                 >
                   流程 / 详情
                 </button>
-                <template v-if="ord.status === 'pending_approval' && auth.can('order:approve') && !auth.user?.linkedEndClientId">
+                <template v-if="ord.status === 'pending_approval' && canApproveOrder && !auth.user?.linkedEndClientId">
                   <button class="teal-btn btn-sm" type="button" data-testid="btn-approve-order" @click="approve(ord.id, true)">审批通过</button>
                   <button class="ghost danger btn-sm" type="button" @click="approve(ord.id, false)">否决</button>
                 </template>
@@ -178,7 +179,7 @@
                   <button class="teal-btn btn-sm" type="button" @click="respondReprice(ord.id, true)">接受新价</button>
                   <button class="ghost danger btn-sm" type="button" @click="respondReprice(ord.id, false)">放弃</button>
                 </template>
-                <template v-else-if="(ord.status === 'confirmed' || ord.status === 'ts_confirmed' || ord.status === 'settled') && auth.can('marketplace:create') && !ord.isSplitParent && ord.direction !== 'unwind'">
+                <template v-else-if="(ord.status === 'confirmed' || ord.status === 'ts_confirmed' || ord.status === 'settled') && canCreateListing && !ord.isSplitParent && ord.direction !== 'unwind'">
                   <button class="ghost btn-sm" type="button" @click="openOrderTapon(ord)">发起 Tap-on</button>
                 </template>
               </div>
@@ -237,7 +238,7 @@
 
         <div class="m-order-actions" @click.stop>
           <button class="ghost btn-xs" type="button" @click="detailOrder = ord">流程 / 详情</button>
-          <template v-if="ord.status === 'pending_approval' && auth.can('order:approve')">
+          <template v-if="ord.status === 'pending_approval' && canApproveOrder">
             <button class="teal-btn btn-xs" type="button" @click="approve(ord.id, true)">审批通过</button>
             <button class="ghost danger btn-xs" type="button" @click="approve(ord.id, false)">否决</button>
           </template>
@@ -247,7 +248,22 @@
           </template>
         </div>
       </div>
-      <div v-if="!filteredOrders.length" class="card-panel empty">暂无符合条件的订单</div>
+      <div v-if="!pagedOrders.length && !loadingOrders" class="card-panel empty">暂无符合条件的订单</div>
+    </div>
+
+    <div class="rfq-pagination">
+      <span class="hint">共 {{ serverTotal }} 笔订单，当前第 {{ page }} 页</span>
+      <el-pagination
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :page-sizes="[10, 20, 50]"
+        :total="serverTotal"
+        background
+        small
+        layout="sizes, prev, pager, next"
+        @current-change="fetchOrderPage"
+        @size-change="resetPageAndFetch"
+      />
     </div>
 
     <!-- 基于订单发起 Tap-on 抽屉 -->
@@ -291,14 +307,15 @@
       module="order"
       :selected-ids="selectedOrderIds"
       :filters="orderExportFilters"
-      :total-filtered-count="filteredOrders.length"
+      :total-filtered-count="serverTotal"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import {computed, reactive, ref} from 'vue';
+import {computed, onMounted, reactive, ref, watch} from 'vue';
 import {ElMessage} from 'element-plus';
+import {api, type OrderListStats} from '@/api/client';
 import OrderDetailDrawer from '@/components/OrderDetailDrawer.vue';
 import ExportTemplateModal from '@/components/ExportTemplateModal.vue';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
@@ -306,6 +323,7 @@ import ActionIcon from '@/components/ActionIcon.vue';
 import TableSkeleton from '@/components/TableSkeleton.vue';
 import {useAuthStore} from '@/stores/auth';
 import {useSaasStore} from '@/stores/saas';
+import {useBuyerModules} from '@/composables/useBuyerModules';
 import {
   getCustodianStatusLabel,
   getOrderExecutionLabel,
@@ -317,6 +335,13 @@ import {
 
 const auth = useAuthStore();
 const saas = useSaasStore();
+const {hasModule, hasFeature} = useBuyerModules();
+const canExportOrder = computed(() => hasFeature('order', 'export'));
+/** 在途可批：岗位有审批权即可推进 pending_approval，不因后来关掉机构「内部审批」子功能而卡死 */
+const canApproveOrder = computed(() => auth.can('order:approve'));
+const canCreateListing = computed(
+  () => auth.can('marketplace:create') && hasFeature('marketplace', 'create') && hasModule('marketplace'),
+);
 const keyword = ref('');
 const statusFilter = ref('');
 const selectedOrderIds = ref<string[]>([]);
@@ -331,48 +356,51 @@ const taponForm = reactive({
   deadline: '2026-12-05 16:00',
 });
 
-const filteredOrders = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  return saas.visibleOrders.filter((o) => {
-    if (statusFilter.value) {
-      if (statusFilter.value === 'rejected') {
-        if (!['rejected_internal', 'declined_issuer', 'cancelled'].includes(o.status)) return false;
-      } else if (statusFilter.value === 'last_look_group') {
-        if (!['pending_last_look', 'repriced'].includes(o.status)) return false;
-      } else if (statusFilter.value === 'active_done_group') {
-        if (!['confirmed', 'ts_confirmed', 'settled'].includes(o.status)) return false;
-      } else if (o.status !== statusFilter.value) {
-        return false;
-      }
-    }
-    if (!kw) return true;
-    const blob = [o.code, o.productName, o.productCode, o.endClientName, o.issuerName, o.terms?.underlying || '', o.isin || '']
-      .join(' ')
-      .toLowerCase();
-    return blob.includes(kw);
-  });
+const loadingOrders = ref(false);
+const page = ref(1);
+const pageSize = ref(20);
+const serverTotal = ref(0);
+const pagedOrders = ref<TradeOrder[]>([]);
+const serverStats = reactive<OrderListStats>({
+  total: 0,
+  pendingApproval: 0,
+  pendingLastLook: 0,
+  repriced: 0,
+  lastLookGroup: 0,
+  pendingFlow: 0,
+  confirmed: 0,
+  tsConfirmed: 0,
+  settled: 0,
+  activeDone: 0,
+  readyFixing: 0,
+  rejected: 0,
 });
 
+let keywordDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 模板仍用 filteredOrders 名，避免大面积改动 */
+const filteredOrders = computed(() => pagedOrders.value);
+
 const buyerOrderMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '全部订单', value: saas.visibleOrders.length, tone: 'neutral', hint: '含询价、拼单与补录订单'},
+  {key: 'all', label: '全部订单', value: serverStats.total, tone: 'neutral', hint: '含询价、拼单与补录订单'},
   {
     key: 'pending_approval',
     label: '待内部审批',
-    value: saas.visibleOrders.filter((o) => o.status === 'pending_approval').length,
+    value: serverStats.pendingApproval,
     tone: 'amber',
     hint: '点击筛选需 CIO / 审批岗放行的订单',
   },
   {
     key: 'last_look_group',
     label: 'Last Look / 重报',
-    value: saas.visibleOrders.filter((o) => o.status === 'pending_last_look' || o.status === 'repriced').length,
+    value: serverStats.lastLookGroup,
     tone: 'indigo',
     hint: '点击筛选等待发行商终确认或重报确认的订单',
   },
   {
     key: 'active_done_group',
     label: '已成交 / TS / 起息',
-    value: saas.visibleOrders.filter((o) => ['confirmed', 'ts_confirmed', 'settled'].includes(o.status)).length,
+    value: serverStats.activeDone,
     tone: 'teal',
     hint: '点击筛选已锁定对客价的成交与起息订单',
   },
@@ -382,19 +410,48 @@ const buyerOrderMetricKey = computed(() => statusFilter.value || 'all');
 
 function onBuyerOrderMetricSelect(key: string) {
   statusFilter.value = key === 'all' ? '' : key;
+  resetPageAndFetch();
 }
 
 const orderExportFilters = computed(() => ({
   keyword: keyword.value.trim() || undefined,
-  status:
-    statusFilter.value && !['last_look_group', 'active_done_group', 'rejected'].includes(statusFilter.value)
-      ? statusFilter.value
-      : undefined,
+  status: statusFilter.value || undefined,
 }));
 
 const allOrdersSelected = computed(
   () => filteredOrders.value.length > 0 && filteredOrders.value.every((o) => selectedOrderIds.value.includes(o.id)),
 );
+
+let orderRequestVersion = 0;
+watch(() => saas.workspaceRevision.order, () => void fetchOrderPage());
+
+async function fetchOrderPage() {
+  const request = ++orderRequestVersion;
+  loadingOrders.value = true;
+  try {
+    const res = await api.queryOrders({
+      page: page.value,
+      pageSize: pageSize.value,
+      keyword: keyword.value,
+      status: statusFilter.value || undefined,
+    });
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = res.items;
+    serverTotal.value = res.total;
+    Object.assign(serverStats, res.stats);
+  } catch {
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = saas.visibleOrders;
+    serverTotal.value = saas.visibleOrders.length;
+  } finally {
+    if (request === orderRequestVersion) loadingOrders.value = false;
+  }
+}
+
+function resetPageAndFetch() {
+  page.value = 1;
+  void fetchOrderPage();
+}
 
 function toggleSelectOrder(id: string) {
   if (selectedOrderIds.value.includes(id)) {
@@ -418,6 +475,7 @@ async function approve(id: string, ok: boolean) {
   try {
     await saas.approveOrder(id, ok);
     ElMessage.success(ok ? '内部审批已通过，订单进入发行商 Last Look' : '审批岗已否决该订单');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '审批失败');
   }
@@ -427,10 +485,21 @@ async function respondReprice(id: string, accept: boolean) {
   try {
     await saas.buyerRespondReprice(id, accept);
     ElMessage.success(accept ? '已接受重报对客价，订单锁定成交' : '已放弃重报订单');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '操作失败');
   }
 }
+
+watch(statusFilter, () => resetPageAndFetch());
+watch(keyword, () => {
+  if (keywordDebounceTimer) clearTimeout(keywordDebounceTimer);
+  keywordDebounceTimer = setTimeout(() => resetPageAndFetch(), 300);
+});
+
+onMounted(() => {
+  void fetchOrderPage();
+});
 
 function openOrderTapon(ord: TradeOrder) {
   taponOrder.value = ord;
@@ -483,6 +552,17 @@ function orderClass(s: OrderStatus) {
 </script>
 
 <style scoped>
+.rfq-pagination {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line-soft);
+}
+
 .mobile-orders-cards {
   display: none;
 }

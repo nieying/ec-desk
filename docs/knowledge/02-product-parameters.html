@@ -42,7 +42,7 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="01-user-roles.html">用户角色</a></li><li><a class="current" href="02-product-parameters.html">产品参数</a></li><li><a href="03-product-definitions.html">产品定义</a></li><li><a href="quotation/01-background.html">询价</a></li><li><a href="marketplace.html">Marketplace</a></li><li><a href="order-lifecycle/01-order.html">订单</a></li><li><a href="order-lifecycle/02-lifecycle.html">存续</a></li></ul></nav>
+    <nav><a class="brand" href="../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="01-user-roles.html">用户角色</a></li><li><a class="current" href="02-product-parameters.html">产品参数</a></li><li><a href="03-product-definitions.html">产品定义</a></li><li><a href="quotation/01-background.html">询价</a></li><li><a href="quotation/02-daily-quote.html">每日询价</a></li><li><a href="marketplace.html">Tap-on 拼单</a></li><li><a href="order-lifecycle/01-order.html">订单</a></li><li><a href="order-lifecycle/02-lifecycle.html">存续</a></li></ul><h2>设计</h2><ul><li><a href="../design/01-architecture.html">工作台架构</a></li><li><a href="../design/02-data-realtime.html">数据与实时</a></li></ul></nav>
     <main><article><h1>产品参数</h1>
 <p>当前系统做的是票据行业的结构化产品。一个产品不是写死的表单，而是一组参数。询价、交易、存续用的是同一批参数，差别只在这个场景要不要展示、要不要必填。</p>
 <p>材料：<code>ec-web/utils/jsonSchema/params.js</code>、<code>productRules.js</code>、<code>const.js</code>、<code>rules.js</code>。</p>
@@ -94,7 +94,10 @@ tr:last-child td { border-bottom: 0; }
 <p>代码里还有 CLN、Autocall Booster、Booster、DRAN、DRACLN、Leveraged Steepener、Tracker Certificate，以及名为 Structured Notes(Others) 的类型。它们没有进 <code>params.js</code> 的产品枚举，也没有 <code>productRules</code>。先归在 Other，参数组合还没有。</p>
 <h2>场景怎么用同一批参数</h2>
 <div class="table-wrap"><table><thead><tr><th>场景</th><th>现网可选产品</th></tr></thead><tbody><tr><td>询价</td><td>Notes 除 Sharkfin，加 OTC 全部。即 1、5、2、9、3、4、8、11、6、7、10</td></tr><tr><td>每日询价</td><td>询价名单去掉 Phoenix 和 VAN</td></tr><tr><td>交易</td><td>询价名单，再加 Other 全部和 Sharkfin</td></tr><tr><td>存续</td><td>1、5、2、3、6、7、8、12、13、14</td></tr><tr><td>Tap On 发布条款</td><td>与交易相同的必填符号，产品是 Notes 为主：1、5、2、9、3、4、8、11、12</td></tr><tr><td>组合</td><td>1、5、2、3、4、8</td></tr><tr><td>AI</td><td>1、6、7、2、5、8</td></tr></tbody></table></div>
-<p>所以询价、交易、存续不是三套字段，而是同一本原子字典上的三个视图。</p></article></main>
+<p>所以询价、交易、存续不是三套字段，而是同一本原子字典上的三个视图。</p>
+<h2>落库与检索</h2>
+<p>询价 / 订单上的条款仍以 JSON 保存完整原子取值，并带 schema 版本号，便于字段演进。标的（underlying）等少数高频检索字段会提升为独立列，方便台账按股票代码筛选；字段含义仍以本页原子字典为准。技术约定见 <a href="../design/02-data-realtime.html">数据与实时</a>。</p>
+</article></main>
   </div>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
   <script>mermaid.initialize({startOnLoad: true, theme: 'neutral', securityLevel: 'loose'});</script>

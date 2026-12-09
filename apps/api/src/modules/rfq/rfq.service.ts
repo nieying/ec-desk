@@ -1,18 +1,22 @@
-import {BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
+import {BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
 import {
   type ActiveSession,
   computeClientPrice,
   computeGrossMargin,
   isSettlementSelectableProduct,
   normalizeSettlementType,
+  normalizeTerms,
   orgShortLabel,
   parseUnderlyings,
   projectRfqForSession,
   round2,
   simulateIssuerNakedQuote,
+  TERMS_SCHEMA_VERSION,
 } from '@ec-desk/shared';
 import {AuditService} from '../../common/audit.service';
-import {mapDaily, mapRfq, nowLabel} from '../../common/mappers';
+import {assertBuyerModule} from '../../common/buyer-modules.guard';
+import {mapDaily, mapOrg, mapRfq, nowLabel} from '../../common/mappers';
+import {assertDemoFeaturesEnabled} from '../../common/runtime-config';
 import {requireSide, type AuthenticatedSession} from '../../common/session';
 import {PrismaService} from '../../infra/prisma.service';
 
@@ -45,6 +49,7 @@ export class RfqService {
     requireSide(session, 'buyer');
     const buyer = await this.prisma.organization.findUnique({where: {id: session.buyerOrgId}});
     if (!buyer) throw new NotFoundException('买方机构不存在');
+    assertBuyerModule(session, mapOrg(buyer), 'rfq', 'create');
     if (buyer.status !== 'active') {
       throw new ForbiddenException('当前机构已被暂停，暂不允许发起新询价');
     }
@@ -139,10 +144,11 @@ export class RfqService {
 
     const primaryUnderlying = parseUnderlyings(input.terms?.underlying)[0];
     const resolvedCurrency = input.currency?.trim() || input.terms?.currency?.trim() || primaryUnderlying.quoteCurrency || 'USD';
-    const nextTerms: Record<string, string> = {
+    const normalized = normalizeTerms({
       ...input.terms,
       currency: resolvedCurrency,
-    };
+    });
+    const nextTerms: Record<string, string> = {...normalized.terms};
     if (isSettlementSelectableProduct(input.productCode) && !nextTerms.settlementType) {
       nextTerms.settlementType = normalizeSettlementType(input.terms?.settlementType) === 'Cash' ? '0' : '1';
     }
@@ -277,11 +283,7 @@ export class RfqService {
         ? 'routed'
         : 'submitted';
 
-    const count = await this.prisma.rfqRequest.count();
-    const row = await this.prisma.rfqRequest.create({
-      data: {
-        id: `rfq-${Date.now()}`,
-        code: `RFQ-${261201 + count}`,
+    const data = {
         buyerOrgId: buyer.id,
         buyerOrgName: buyer.name,
         advisorName: resolvedAdvisorName,
@@ -301,22 +303,28 @@ export class RfqService {
         contractMode: primaryContract?.mode ?? null,
         notional: input.notional,
         currency: resolvedCurrency,
+        underlying: normalized.searchable.underlying || null,
+        termsSchemaVersion: TERMS_SCHEMA_VERSION,
         terms: nextTerms as unknown as object,
         status: rfqStatus,
         claimedByDesk: autoQuotesData.length ? '自动电子路由 (FIX / API)' : null,
         releasedQuoteId: bestAutoQuoteId,
         createdAt: nowLabel(),
         ...(autoQuotesData.length ? {issuerQuotes: {create: autoQuotesData}} : {}),
-      },
-      include: {issuerQuotes: true},
+    };
+    const row = await this.prisma.$transaction(async tx => {
+      const [{seq}] = await tx.$queryRaw<{seq: number}[]>`
+        SELECT nextval(pg_get_serial_sequence('"RfqRequest"', 'seq'))::integer AS seq`;
+      const submitted = await tx.rfqRequest.create({
+        data: {...data, id: `rfq-live-${seq}`, code: `RFQ-LIVE-${seq}`, seq},
+        include: {issuerQuotes: true},
+      });
+      await this.audit.record(
+        tx, session, 'RFQ_SUBMIT', 'rfq', submitted.id,
+        `${submitted.code} (${submitted.productCode}${contractIdsVal.length ? ` / ${contractIdsVal.length}条合约` : ''}${autoQuotesData.length ? ` / 自动直连回价 ${autoQuotesData.length} 条` : ''}${resolvedClientId ? '' : ' / 未指定客户'})`,
+      );
+      return submitted;
     });
-    await this.audit.log(
-      session,
-      'RFQ_SUBMIT',
-      'rfq',
-      row.id,
-      `${row.code} (${row.productCode}${contractIdsVal.length ? ` / ${contractIdsVal.length}条合约` : ''}${autoQuotesData.length ? ` / 自动直连回价 ${autoQuotesData.length} 条` : ''}${resolvedClientId ? '' : ' / 未指定客户'})`,
-    );
     return projectRfqForSession(mapRfq(row), session);
   }
 
@@ -347,14 +355,15 @@ export class RfqService {
 
     let createdCount = 0;
     await this.prisma.$transaction(async (tx) => {
-      await tx.rfqRequest.update({
-        where: {id: rfqId},
+      const changed = await tx.rfqRequest.updateMany({
+        where: {id: rfqId, status: {equals: existing.status, notIn: ['ordered', 'closed']}},
         data: {
           claimedByDesk: 'Jason Li (交易台)',
           discloseEndClient: existing.endClientId ? discloseEndClient : false,
           status: 'inquiring',
         },
       });
+      if (changed.count !== 1) throw new ConflictException('询价状态已变更，不能重新拆发');
       for (const iss of issuers) {
         const matchedContracts = boundContracts.filter((c) => {
           const ids = Array.isArray(c.issuerOrgIds) ? (c.issuerOrgIds as string[]) : [];
@@ -397,8 +406,8 @@ export class RfqService {
           createdCount += 1;
         }
       }
+      await this.audit.record(tx, session, 'RFQ_DISPATCH', 'rfq', rfqId, `拆发 ${createdCount || issuers.length} 条发行商合约通道`);
     });
-    await this.audit.log(session, 'RFQ_DISPATCH', 'rfq', rfqId, `拆发 ${createdCount || issuers.length} 条发行商合约通道`);
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return mapRfq(updated!);
   }
@@ -422,10 +431,7 @@ export class RfqService {
         });
     if (!iq) throw new NotFoundException('该发行商未收到此询价');
 
-    await this.prisma.issuerQuote.update({
-      where: {id: iq.id},
-      data:
-        payload.action === 'reject'
+    const data = payload.action === 'reject'
           ? {
               status: 'rejected',
               rejectReason: payload.reason || '无法报价',
@@ -437,9 +443,32 @@ export class RfqService {
               validUntil: payload.validUntil,
               rejectReason: null,
               updatedAt: nowLabel(),
-            },
+            };
+    await this.prisma.$transaction(async tx => {
+      // 自动直连报价可以更新。若旧报价已对客可见，同事务撤下旧价并刷新买方。
+      const buyerQuoteWasVisible = iq.status === 'released' && iq.clientPrice != null;
+      if (iq.status === 'released') {
+        const [rfq] = await tx.$queryRaw<{status: string; releasedQuoteId: string | null}[]>`
+          SELECT "status", "releasedQuoteId" FROM "RfqRequest" WHERE "id" = ${rfqId} FOR UPDATE`;
+        if (!rfq || ['ordered', 'closed'].includes(rfq.status)) throw new ConflictException('询价已结束');
+        if (rfq.releasedQuoteId === iq.id) {
+          const next = await tx.issuerQuote.findFirst({
+            where: {rfqId, id: {not: iq.id}, status: 'released', clientPrice: {not: null}},
+            orderBy: {id: 'asc'}, select: {id: true},
+          });
+          await tx.rfqRequest.update({
+            where: {id: rfqId},
+            data: {releasedQuoteId: next?.id ?? null, status: !next && rfq.status === 'released' ? 'inquiring' : rfq.status},
+          });
+        }
+      }
+      const updated = await tx.issuerQuote.updateMany({
+        where: {id: iq.id, status: iq.status},
+        data,
+      });
+      if (updated.count !== 1) throw new ConflictException('报价状态已变更，请刷新后重试');
+      await this.audit.record(tx, session, 'ISSUER_REPLY', 'issuer_quote', iq.id, payload.action, {buyerQuoteWasVisible});
     });
-    await this.audit.log(session, 'ISSUER_REPLY', 'issuer_quote', iq.id, payload.action);
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return projectRfqForSession(mapRfq(updated!), session);
   }
@@ -459,9 +488,14 @@ export class RfqService {
     const clientPrice = computeClientPrice(rfq.solveKey, iq.nakedValue, ufPercent, tenor);
     const grossMargin = computeGrossMargin(rfq.solveKey, iq.nakedValue, clientPrice, ufPercent);
 
-    await this.prisma.$transaction([
-      this.prisma.issuerQuote.update({
-        where: {id: iq.id},
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.rfqRequest.updateMany({
+        where: {id: rfqId, status: {equals: rfq.status, notIn: ['ordered', 'closed']}},
+        data: {releasedQuoteId: iq.id, status: 'released'},
+      });
+      if (changed.count !== 1) throw new ConflictException('询价状态已变更，不能释放报价');
+      const released = await tx.issuerQuote.updateMany({
+        where: {id: iq.id, status: iq.status, nakedValue: iq.nakedValue},
         data: {
           uf: round2(ufPercent),
           grossMargin,
@@ -469,14 +503,11 @@ export class RfqService {
           status: 'released',
           updatedAt: nowLabel(),
         },
-      }),
-      this.prisma.rfqRequest.update({
-        where: {id: rfqId},
-        data: {releasedQuoteId: iq.id, status: 'released'},
-      }),
-    ]);
+      });
+      if (released.count !== 1) throw new ConflictException('报价已更新，请刷新后释放');
+      await this.audit.record(tx, session, 'RFQ_RELEASE', 'rfq', rfqId, `${iq.issuerName} UF=${ufPercent}% -> 对客价=${clientPrice}`);
+    });
 
-    await this.audit.log(session, 'RFQ_RELEASE', 'rfq', rfqId, `${iq.issuerName} UF=${ufPercent}% -> 对客价=${clientPrice}`);
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return mapRfq(updated!);
   }
@@ -494,26 +525,29 @@ export class RfqService {
 
     const remainingReleased = rfq.issuerQuotes.filter((q) => q.id !== quoteId && q.status === 'released');
 
-    await this.prisma.$transaction([
-      this.prisma.issuerQuote.update({
-        where: {id: iq.id},
-        data: {status: 'quoted', updatedAt: nowLabel()},
-      }),
-      this.prisma.rfqRequest.update({
-        where: {id: rfqId},
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.rfqRequest.updateMany({
+        where: {id: rfqId, status: rfq.status, releasedQuoteId: rfq.releasedQuoteId},
         data: {
           status: remainingReleased.length ? 'released' : 'inquiring',
           releasedQuoteId: remainingReleased[0]?.id ?? null,
         },
-      }),
-    ]);
+      });
+      if (changed.count !== 1) throw new ConflictException('询价状态已变更，不能撤回报价');
+      const unreleased = await tx.issuerQuote.updateMany({
+        where: {id: iq.id, status: 'released'},
+        data: {status: 'quoted', updatedAt: nowLabel()},
+      });
+      if (unreleased.count !== 1) throw new ConflictException('报价已被其他操作更新');
+      await this.audit.record(tx, session, 'RFQ_UNRELEASE', 'rfq', rfqId, `撤回释放 ${iq.issuerName}`);
+    });
 
-    await this.audit.log(session, 'RFQ_UNRELEASE', 'rfq', rfqId, `撤回释放 ${iq.issuerName}`);
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return mapRfq(updated!);
   }
 
   async simulateIssuerQuotes(session: AuthenticatedSession, rfqId: string) {
+    assertDemoFeaturesEnabled('模拟发行商报价');
     requireSide(session, 'desk');
     let rfq = await this.prisma.rfqRequest.findUnique({
       where: {id: rfqId},
@@ -570,11 +604,12 @@ export class RfqService {
     }
 
     const validUntil = '18:30';
-    await this.prisma.$transaction(
-      pendingQuotes.map((q) => {
+    await this.prisma.$transaction(async tx => {
+      const changedIssuerIds: string[] = [];
+      for (const q of pendingQuotes) {
         const simulated = simulateIssuerNakedQuote(rfq!.solveKey, terms, q.issuerOrgId);
-        return this.prisma.issuerQuote.update({
-          where: {id: q.id},
+        const updated = await tx.issuerQuote.updateMany({
+          where: {id: q.id, status: 'pending'},
           data: {
             status: 'quoted',
             nakedValue: simulated,
@@ -583,16 +618,13 @@ export class RfqService {
             updatedAt: nowLabel(),
           },
         });
-      }),
-    );
-
-    await this.audit.log(
-      session,
-      'RFQ_SIMULATE_QUOTES',
-      'rfq',
-      rfqId,
-      `模拟生成 ${pendingQuotes.length} 家发行商内部报价`,
-    );
+        if (updated.count) changedIssuerIds.push(q.issuerOrgId);
+      }
+      if (changedIssuerIds.length) {
+        await this.audit.record(tx, session, 'RFQ_SIMULATE_QUOTES', 'rfq', rfqId,
+          `模拟生成 ${changedIssuerIds.length} 条发行商内部报价`, {changedIssuerIds});
+      }
+    });
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return mapRfq(updated!);
   }
@@ -604,16 +636,18 @@ export class RfqService {
     if (session.side === 'buyer' && rfq.buyerOrgId !== session.buyerOrgId) {
       throw new ForbiddenException('无权操作其他机构询价');
     }
-    await this.prisma.$transaction([
-      this.prisma.rfqRequest.update({
-        where: {id: rfqId},
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.rfqRequest.updateMany({
+        where: {id: rfqId, status: {equals: rfq.status, notIn: ['ordered', 'closed']}},
         data: {status: 'inquiring', releasedQuoteId: null},
-      }),
-      this.prisma.issuerQuote.updateMany({
+      });
+      if (changed.count !== 1) throw new ConflictException('询价已处理，不能重新询价');
+      await tx.issuerQuote.updateMany({
         where: {rfqId, status: {in: ['released', 'quoted']}},
         data: {status: 'pending'},
-      }),
-    ]);
+      });
+      await this.audit.record(tx, session, 'RFQ_REASK', 'rfq', rfqId, rfq.code);
+    });
     const updated = await this.prisma.rfqRequest.findUnique({where: {id: rfqId}, include: {issuerQuotes: true}});
     return projectRfqForSession(mapRfq(updated!), session);
   }

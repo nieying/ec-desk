@@ -150,9 +150,10 @@
                   Tap-on
                 </button>
                 <button
-                  v-if="q.status === 'released' && q.clientPrice != null"
+                  v-if="canShareQuote && q.status === 'released' && q.clientPrice != null"
                   class="ghost ql-btn share-btn"
                   type="button"
+                  data-testid="btn-ladder-share-quote"
                   title="生成该报价对客分享图"
                   @click="emit('share-quote', rfq, q.id)"
                 >
@@ -222,9 +223,10 @@
             Tap-on
           </button>
           <button
-            v-if="q.status === 'released' && q.clientPrice != null"
+            v-if="canShareQuote && q.status === 'released' && q.clientPrice != null"
             class="ghost ql-btn share-btn"
             type="button"
+            data-testid="btn-ladder-share-quote"
             @click="emit('share-quote', rfq, q.id)"
           >
             <ActionIcon name="share" :size="11" />
@@ -259,13 +261,18 @@ import {
 import ActionIcon from '@/components/ActionIcon.vue';
 import {useSaasStore} from '@/stores/saas';
 
-const props = defineProps<{
-  rfq: RfqRequest;
-  canPlaceOrder: boolean;
-  canCreateListing: boolean;
-  quoteOrderAllowed: (q: IssuerQuote) => boolean;
-  canOrderFn: (rfq: RfqRequest, quoteId?: string) => {allowed: boolean; reason?: string};
-}>();
+const props = withDefaults(
+  defineProps<{
+    rfq: RfqRequest;
+    canPlaceOrder: boolean;
+    canCreateListing: boolean;
+    /** 机构未开通询价分享时隐藏阶梯/卡片内分享按钮 */
+    canShareQuote?: boolean;
+    quoteOrderAllowed: (q: IssuerQuote) => boolean;
+    canOrderFn: (rfq: RfqRequest, quoteId?: string) => {allowed: boolean; reason?: string};
+  }>(),
+  {canShareQuote: true},
+);
 
 const emit = defineEmits<{
   'place-order': [rfq: RfqRequest, q: IssuerQuote];

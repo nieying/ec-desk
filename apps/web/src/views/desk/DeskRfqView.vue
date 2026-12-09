@@ -10,6 +10,7 @@
           class="ghost"
           type="button"
           data-testid="btn-desk-rfq-export"
+          :disabled="queueLoading || Boolean(queueError)"
           @click="exportModalOpen = true"
         >
           <ActionIcon name="download" />
@@ -25,7 +26,7 @@
     />
 
     <div class="sub-tabs">
-      <button type="button" :class="{on: tab === 'inbox'}" @click="tab = 'inbox'">询价收件箱 ({{ saas.rfqs.length }})</button>
+      <button type="button" :class="{on: tab === 'inbox'}" @click="tab = 'inbox'">询价收件箱 ({{ queueStats.total }})</button>
       <button type="button" :class="{on: tab === 'daily'}" @click="tab = 'daily'">每日批量报价板 ({{ saas.dailyQuotes.length }})</button>
     </div>
 
@@ -34,7 +35,7 @@
       <section class="card-panel">
         <div class="panel-head">
           <h2 class="panel-title">询价队列</h2>
-          <span class="badge">{{ filteredDeskRfqs.length }} / {{ saas.rfqs.length }} 笔</span>
+          <span class="badge">{{ queueTotal }} / {{ queueStats.total }} 笔</span>
         </div>
         <div class="desk-queue-filters">
           <el-input
@@ -42,22 +43,26 @@
             size="small"
             clearable
             placeholder="搜单号 / 标的 / 买方 / 客户…"
-            @input="queuePage = 1"
           />
           <el-select
             v-model="queueStatus"
             size="small"
             style="width: 118px"
-            @change="queuePage = 1"
           >
             <el-option label="全部状态" value="all" />
             <el-option label="待认领" value="submitted" />
             <el-option label="询价中" value="inquiring" />
             <el-option label="已释放" value="released" />
             <el-option label="已下单" value="ordered" />
+            <el-option label="已过期" value="expired" />
+            <el-option label="已关闭" value="closed" />
           </el-select>
         </div>
-        <TableSkeleton v-if="saas.backend.loading && !pagedDeskRfqs.length" mode="cards" :rows="4" />
+        <div v-if="queueError" class="empty" role="alert">
+          <p>{{ queueError }}</p>
+          <button type="button" class="ghost btn-sm" @click="fetchQueuePage()">重新加载</button>
+        </div>
+        <TableSkeleton v-else-if="queueLoading && !pagedDeskRfqs.length" mode="cards" :rows="4" />
         <div v-else class="list-stack">
           <div
             v-for="rfq in pagedDeskRfqs"
@@ -87,11 +92,12 @@
           </div>
           <div v-if="!pagedDeskRfqs.length" class="empty">当前筛选条件下暂无询价</div>
         </div>
-        <div v-if="filteredDeskRfqs.length > queuePageSize" class="desk-queue-pager">
+        <div v-if="queueTotal > queuePageSize" class="desk-queue-pager">
           <el-pagination
-            v-model:current-page="queuePage"
+            :current-page="queuePage"
             :page-size="queuePageSize"
-            :total="filteredDeskRfqs.length"
+            :total="queueTotal"
+            @update:current-page="changeQueuePage"
             small
             background
             layout="prev, pager, next"
@@ -158,7 +164,7 @@
                 认领并拆发询价
               </button>
               <button
-                v-if="auth.can('rfq:reply')"
+                v-if="auth.can('rfq:reply') && saas.backend.demoFeatures"
                 class="ghost btn-sm"
                 type="button"
                 data-testid="btn-simulate-quotes"
@@ -368,13 +374,15 @@
       v-model:open="exportModalOpen"
       module="rfq"
       :filters="deskExportFilters"
-      :total-filtered-count="filteredDeskRfqs.length"
+      :total-filtered-count="queueTotal"
     />
   </div>
 </template>
 
 <script setup lang="ts">
 import {computed, reactive, ref, watch, watchEffect} from 'vue';
+import {api} from '@/api/client';
+import {useServerPagedList} from '@/composables/useServerPagedList';
 import {useRouter} from 'vue-router';
 import {ElMessage} from 'element-plus';
 import {computeClientPrice, type IssuerQuote, type RfqRequest, type RfqStatus} from '@ec-desk/shared';
@@ -395,8 +403,6 @@ const tab = ref<'inbox' | 'daily'>('inbox');
 const activeId = ref('');
 const queueKeyword = ref('');
 const queueStatus = ref('all');
-const queuePage = ref(1);
-const queuePageSize = 10;
 const shareModalOpen = ref(false);
 const shareRfqTarget = ref<RfqRequest | null>(null);
 const exportModalOpen = ref(false);
@@ -407,32 +413,32 @@ const simulating = ref(false);
 const ufInputs = reactive<Record<string, number>>({});
 const dailyUfInputs = reactive<Record<string, number>>({});
 
-const manualTarget = ref<IssuerQuote | null>(null);
+const manualTarget = ref<(IssuerQuote & {rfqId: string}) | null>(null);
 const manualValue = ref(14.0);
 const listingOpen = ref(false);
 const lstForm = reactive({denomination: 100_000, minSize: 500_000, maxSize: 1_000_000, deadline: '2026-12-03 16:00'});
-
-const filteredDeskRfqs = computed(() => {
-  const kw = queueKeyword.value.trim().toLowerCase();
-  return saas.rfqs.filter((r) => {
-    if (queueStatus.value !== 'all' && r.status !== queueStatus.value) return false;
-    if (!kw) return true;
-    const blob = [r.code, r.productName, r.productCode, r.buyerOrgName, r.endClientName, r.terms?.underlying || '']
-      .join(' ')
-      .toLowerCase();
-    return blob.includes(kw);
-  });
-});
-
-const pagedDeskRfqs = computed(() => {
-  const start = (queuePage.value - 1) * queuePageSize;
-  return filteredDeskRfqs.value.slice(start, start + queuePageSize);
-});
 
 const deskExportFilters = computed(() => ({
   keyword: queueKeyword.value.trim() || undefined,
   status: queueStatus.value !== 'all' ? queueStatus.value : undefined,
 }));
+
+const {
+  items: pagedDeskRfqs, page: queuePage, pageSize: queuePageSize, total: queueTotal,
+  stats: queueStats, error: queueError, loading: queueLoading, fetchPage: fetchQueuePage, debounceFetch,
+} = useServerPagedList({
+  pageSize: 10,
+  initialStats: {total: 0, pending: 0, submitted: 0, inquiring: 0, released: 0, quoted: 0, ordered: 0, expired: 0, closed: 0},
+  watchSources: [queueStatus],
+  queryFn: pagination => api.queryRfqs({...deskExportFilters.value, ...pagination}),
+});
+watch(queueKeyword, () => debounceFetch());
+watch(() => saas.workspaceRevision.rfq, () => void fetchQueuePage());
+
+function changeQueuePage(page: number) {
+  queuePage.value = page;
+  void fetchQueuePage();
+}
 
 function openDeskShareModal(rfq: RfqRequest) {
   shareRfqTarget.value = rfq;
@@ -440,25 +446,25 @@ function openDeskShareModal(rfq: RfqRequest) {
 }
 
 const deskRfqMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '全部询价', value: saas.rfqs.length, tone: 'neutral', hint: '查看收件箱全部询价'},
+  {key: 'all', label: '全部询价', value: queueStats.total, tone: 'neutral', hint: '查看收件箱全部询价'},
   {
     key: 'submitted',
     label: '待认领',
-    value: saas.rfqs.filter((r) => r.status === 'submitted').length,
+    value: queueStats.submitted,
     tone: 'amber',
     hint: '需拆发给发行商比价',
   },
   {
     key: 'inquiring',
     label: '比价中',
-    value: saas.rfqs.filter((r) => r.status === 'inquiring').length,
+    value: queueStats.inquiring,
     tone: 'indigo',
     hint: '支持电话代录、发行商直报或模拟报价',
   },
   {
     key: 'released',
     label: '已释放对客价',
-    value: saas.rfqs.filter((r) => r.status === 'released').length,
+    value: queueStats.released,
     tone: 'teal',
     hint: '买方可在已释放报价中择优下单',
   },
@@ -480,10 +486,9 @@ function onDeskMetricSelect(key: string) {
   }
   tab.value = 'inbox';
   queueStatus.value = key;
-  queuePage.value = 1;
 }
 
-const selectedRfq = computed(() => saas.rfqs.find((r) => r.id === activeId.value) ?? filteredDeskRfqs.value[0] ?? saas.rfqs[0]);
+const selectedRfq = computed(() => pagedDeskRfqs.value.find((r) => r.id === activeId.value) ?? pagedDeskRfqs.value[0]);
 
 const releasableQuotes = computed(() =>
   (selectedRfq.value?.issuerQuotes ?? []).filter((q) => q.nakedValue != null && q.status !== 'released'),
@@ -495,10 +500,16 @@ function releasedCountOf(rfq: RfqRequest) {
 
 watch(
   selectedRfq,
-  (rfq) => {
+  (rfq, previous) => {
+    if (rfq?.id !== previous?.id) {
+      manualTarget.value = null;
+      listingOpen.value = false;
+      discloseFlag.value = rfq?.discloseEndClient ?? false;
+    } else if (rfq && previous && discloseFlag.value === previous.discloseEndClient) {
+      discloseFlag.value = rfq.discloseEndClient;
+    }
     if (!rfq) return;
     activeId.value = rfq.id;
-    discloseFlag.value = rfq.discloseEndClient;
     for (const q of rfq.issuerQuotes) {
       if (ufInputs[q.id] == null) {
         ufInputs[q.id] = q.uf ?? (q.contractUfBps != null ? Number((q.contractUfBps / 100).toFixed(2)) : 1.0);
@@ -527,6 +538,8 @@ async function dispatchRfq() {
     ElMessage.success('已拆发给选中发行商，等待发行商回价或使用模拟报价');
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '拆发失败');
+  } finally {
+    void fetchQueuePage();
   }
 }
 
@@ -540,6 +553,7 @@ async function simulateQuotes() {
     ElMessage.error(err instanceof Error ? err.message : '模拟报价失败');
   } finally {
     simulating.value = false;
+    void fetchQueuePage();
   }
 }
 
@@ -551,19 +565,24 @@ async function releaseQuote(quoteId: string) {
     ElMessage.success('已加 UF 释放对客价给买方');
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '释放报价失败');
+  } finally {
+    void fetchQueuePage();
   }
 }
 
 async function releaseAllQuoted() {
-  if (!selectedRfq.value || !releasableQuotes.value.length) return;
+  const rfqId = selectedRfq.value?.id;
+  if (!rfqId || !releasableQuotes.value.length) return;
   try {
     const targets = [...releasableQuotes.value];
     for (const q of targets) {
-      await saas.releaseQuoteToBuyer(selectedRfq.value.id, q.id, ufInputs[q.id] ?? 1.0);
+      await saas.releaseQuoteToBuyer(rfqId, q.id, ufInputs[q.id] ?? 1.0);
     }
     ElMessage.success(`已同时向买方释放 ${targets.length} 家发行商对客报价`);
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '批量释放失败');
+  } finally {
+    void fetchQueuePage();
   }
 }
 
@@ -574,25 +593,31 @@ async function unreleaseQuote(quoteId: string) {
     ElMessage.success('已撤回该发行商的对客释放报价');
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '撤回失败');
+  } finally {
+    void fetchQueuePage();
   }
 }
 
 function openManualQuote(q: IssuerQuote) {
-  manualTarget.value = q;
+  if (!selectedRfq.value) return;
+  manualTarget.value = {...q, rfqId: selectedRfq.value.id};
   manualValue.value = 14.0;
 }
 
 async function saveManualQuote() {
-  if (!selectedRfq.value || !manualTarget.value) return;
+  const target = manualTarget.value;
+  if (!target || selectedRfq.value?.id !== target.rfqId) return;
   try {
-    await saas.submitIssuerQuote(selectedRfq.value.id, manualTarget.value.issuerOrgId, 'quote', {
+    await saas.submitIssuerQuote(target.rfqId, target.issuerOrgId, 'quote', {
       nakedValue: manualValue.value,
-      quoteId: manualTarget.value.id,
+      quoteId: target.id,
     });
     ElMessage.success('已代录发行商内部报价');
-    manualTarget.value = null;
+    if (manualTarget.value === target) manualTarget.value = null;
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '代录报价失败');
+  } finally {
+    void fetchQueuePage();
   }
 }
 
@@ -619,9 +644,21 @@ function openListingDrawer() {
 }
 
 async function confirmLaunch() {
-  if (!selectedRfq.value) return;
+  const rfq = selectedRfq.value;
+  if (!rfq) return;
   try {
-    const lst = await saas.launchListingFromRfq(selectedRfq.value.id, lstForm);
+    // 深页询价不一定在 saas.rfqs 的首页缓存内，挂单应使用当前查询返回的报价。
+    const quote = rfq.issuerQuotes.find((q) => q.id === rfq.releasedQuoteId)
+      ?? rfq.issuerQuotes.find((q) => q.status === 'released');
+    const lst = await api.createListing({
+      rfqId: rfq.id,
+      ...lstForm,
+      quoteId: quote?.id,
+      clientNotePrice: rfq.solveKey === 'notePrice' && quote?.clientPrice != null
+        ? quote.clientPrice
+        : Number(rfq.terms.notePrice || 99),
+    });
+    await saas.bootstrap();
     ElMessage.success(`跟单 ${lst.code} 已挂出`);
     listingOpen.value = false;
     router.push('/desk/marketplace');

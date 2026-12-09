@@ -15,14 +15,23 @@
     <MetricStrip
       :items="buyerPosMetrics"
       :active-key="posStatusFilter"
-      @select="posStatusFilter = $event"
+      @select="onPosMetricSelect"
     />
 
     <PositionListPanel
       role="buyer"
-      :positions="displayedPositions"
-      :loading="saas.backend.loading"
+      :positions="items"
+      :loading="loading"
       @open-detail="detailPosId = $event"
+    />
+
+    <ServerPaginationBar
+      v-model:page="page"
+      v-model:page-size="pageSize"
+      :total="total"
+      unit="笔持仓"
+      @change="fetchPage"
+      @size-change="resetAndFetch"
     />
 
     <PositionDetailDrawer :position="detailPos" :can-evaluate="false" @close="detailPosId = ''" />
@@ -30,10 +39,13 @@
 </template>
 
 <script setup lang="ts">
-import {computed, ref} from 'vue';
+import {computed, ref, watch} from 'vue';
+import {api, type PositionListStats} from '@/api/client';
+import {useServerPagedList} from '@/composables/useServerPagedList';
 import PositionDetailDrawer from '@/components/PositionDetailDrawer.vue';
 import PositionListPanel from '@/components/PositionListPanel.vue';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
+import ServerPaginationBar from '@/components/ServerPaginationBar.vue';
 import {useSaasStore} from '@/stores/saas';
 
 const saas = useSaasStore();
@@ -41,47 +53,64 @@ const filterClientId = ref('');
 const posStatusFilter = ref('all');
 const detailPosId = ref('');
 
-const filteredPositions = computed(() =>
-  saas.visiblePositions.filter((p) => !filterClientId.value || p.endClientId === filterClientId.value),
-);
+const {loading, page, pageSize, total, items, stats, fetchPage, resetAndFetch} = useServerPagedList({
+  initialStats: {
+    total: 0,
+    active: 0,
+    closed: 0,
+    knockedOut: 0,
+    ki: 0,
+    notional: 0,
+  } satisfies PositionListStats,
+  watchSources: [filterClientId],
+  queryFn: ({page: p, pageSize: ps}) =>
+    api.queryPositions({
+      page: p,
+      pageSize: ps,
+      status: posStatusFilter.value,
+      endClientId: filterClientId.value || undefined,
+    }),
+  fallbackItems: () => saas.visiblePositions,
+});
 
-const displayedPositions = computed(() =>
-  filteredPositions.value.filter((p) => {
-    if (posStatusFilter.value === 'active') return p.status === 'active';
-    if (posStatusFilter.value === 'closed') return p.status !== 'active';
-    return true;
-  }),
-);
-
-const totalNotional = computed(() =>
-  filteredPositions.value.reduce((sum, p) => sum + p.notional, 0),
-);
+watch(() => saas.workspaceRevision.position, () => void fetchPage());
 
 const buyerPosMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '全部持仓', value: filteredPositions.value.length, tone: 'neutral'},
+  {key: 'all', label: '全部持仓', value: stats.total, tone: 'neutral'},
   {
     key: 'active',
     label: '存续中',
-    value: filteredPositions.value.filter((p) => p.status === 'active').length,
+    value: stats.active,
     tone: 'teal',
     hint: '点击筛选存续观察中的持仓',
   },
   {
     key: 'closed',
     label: '已敲出 / 到期',
-    value: filteredPositions.value.filter((p) => p.status !== 'active').length,
+    value: stats.closed,
     tone: 'indigo',
     hint: '点击筛选已提前敲出或到期结算的持仓',
   },
   {
     key: 'notional',
     label: '存续名义规模',
-    value: totalNotional.value.toLocaleString(),
+    value: stats.notional.toLocaleString(),
     tone: 'amber',
     hint: '折算存续名义本金合计',
     clickable: false,
   },
 ]);
 
-const detailPos = computed(() => saas.visiblePositions.find((p) => p.id === detailPosId.value) ?? null);
+const detailPos = computed(
+  () =>
+    items.value.find((p) => p.id === detailPosId.value) ??
+    saas.visiblePositions.find((p) => p.id === detailPosId.value) ??
+    null,
+);
+
+function onPosMetricSelect(key: string) {
+  if (key === 'notional') return;
+  posStatusFilter.value = key;
+  resetAndFetch();
+}
 </script>

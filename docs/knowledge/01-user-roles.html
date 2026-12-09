@@ -69,7 +69,7 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a class="current" href="01-user-roles.html">用户角色</a></li><li><a href="02-product-parameters.html">产品参数</a></li><li><a href="03-product-definitions.html">产品定义</a></li><li><a href="quotation/01-background.html">询价</a></li><li><a href="marketplace.html">Marketplace</a></li><li><a href="order-lifecycle/01-order.html">订单</a></li><li><a href="order-lifecycle/02-lifecycle.html">存续</a></li></ul></nav>
+    <nav><a class="brand" href="../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a class="current" href="01-user-roles.html">用户角色</a></li><li><a href="02-product-parameters.html">产品参数</a></li><li><a href="03-product-definitions.html">产品定义</a></li><li><a href="quotation/01-background.html">询价</a></li><li><a href="quotation/02-daily-quote.html">每日询价</a></li><li><a href="marketplace.html">Tap-on 拼单</a></li><li><a href="order-lifecycle/01-order.html">订单</a></li><li><a href="order-lifecycle/02-lifecycle.html">存续</a></li></ul><h2>设计</h2><ul><li><a href="../design/01-architecture.html">工作台架构</a></li><li><a href="../design/02-data-realtime.html">数据与实时</a></li></ul></nav>
     <main><article>
       <h1>用户角色</h1>
       <p class="lead">先看人站在哪一边，再看具体机构或岗位。一个人只属于一家机构。</p>
@@ -107,10 +107,23 @@ const PAGES = [
       "EAM 的投顾按某位终端客户的需求填好条款，发给分销台。",
       "覆盖销售认领。交易台把同一条款分给几家发行商。",
       "报价员各自回价。交易台选一家，加上 UF，把对客价释放给 EAM。",
-      "投顾接受后下单。金额或产品需要审批时，先过买方的审批人。",
+      "投顾接受后下单。本机构若开通了交易订单审批，金额或产品触发规则时先过买方审批人；未开通则直通发行商 Last Look。",
       "运营把成交确认和托管指令发给托管行。",
       "存续运营跟踪观察日，计算代理人确认敲出或票息。收入岗位按 UF 和返佣记账。"
     ] },
+  { id: "buyer-modules", cat: "overview", name: "买方业务模块", title: "买方机构业务模块开通",
+    body: [
+      "岗位权限决定「这个人能做什么」；业务模块决定「这家买方机构买了哪些能力」。两者取交集：机构没开的模块，侧栏不显示，直链与写接口也会拦下。",
+      "分销台在机构准入里为每家买方勾选模块与子功能，默认全开。终端客户、机构合约、机构用户属于治理能力，不进这套模块开关。",
+      "在途例外：已进入待内部审批的订单，只要人还有审批岗位权限，仍可批完或否决；分销台要关「交易订单审批」开关、关「内部审批」子功能或关整模块「交易订单」时，若该机构还有待审单，系统会阻断，须先清完。"
+    ],
+    tables: [{ heads: ["模块", "侧栏", "可配置的子功能（默认全开）"], rows: [
+      ["询价", "询价与每日报价页 · 询价台账", "发起询价、询价导出、询价分享、询价下单（下单另需开通交易订单）"],
+      ["每日报价", "同页 · 晨间报价板", "查看报价板、每日板认购（认购另需开通交易订单）"],
+      ["Tap-on 拼单", "Tap-on 拼单市场", "发起跟单、参团拼单"],
+      ["交易订单", "订单与审批", "内部审批、改单/撤单、订单导出、母单拆账"],
+      ["存续", "存续持仓", "提前平仓、存续导出"]
+    ]}] },
   { id: "eam", cat: "buyer", name: "EAM", title: "EAM 外部资产管理人",
     body: [
       "EAM（External Asset Manager）拿客户的授权，在托管行或私人银行的账户上做投资决定。钱在客户名下，EAM 赚管理费和绩效费，票据不进自己的自营账。",

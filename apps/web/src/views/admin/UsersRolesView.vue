@@ -902,8 +902,8 @@ async function loadData() {
   }
   if (auth.can('audit:read')) {
     tasks.push(
-      api.listAuditLogs(100).then((list) => {
-        auditLogs.value = list;
+      api.listAuditLogs(100).then((res) => {
+        auditLogs.value = res.items;
       }),
     );
   }
@@ -913,7 +913,7 @@ async function loadData() {
 async function switchToAudit() {
   tab.value = 'audit';
   if (auth.can('audit:read')) {
-    auditLogs.value = await api.listAuditLogs(100);
+    auditLogs.value = (await api.listAuditLogs(100)).items;
   }
 }
 

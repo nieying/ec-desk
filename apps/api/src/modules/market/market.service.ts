@@ -334,12 +334,9 @@ export class MarketService {
   async getHistoricalBar(
     rawSymbol: string,
     targetDate: string,
-  ): Promise<{close: number; periodHigh: number; source: 'yahoo' | 'fallback'}> {
+  ): Promise<{close: number; periodHigh: number; source: 'yahoo'} | null> {
     const std = this.toStandardSymbol(rawSymbol);
-    const quote = await this.getQuote(std);
-    if (this.isTestEnv) {
-      return {close: quote.price, periodHigh: quote.high ?? quote.price, source: quote.source};
-    }
+    if (this.isTestEnv) return null;
 
     let bars = this.historyCache.get(std)?.value;
     if (!bars || (this.historyCache.get(std)?.expiresAt ?? 0) <= Date.now()) {
@@ -381,17 +378,11 @@ export class MarketService {
       }
     }
 
-    if (!bars.length) {
-      return {close: quote.price, periodHigh: quote.high ?? quote.price, source: quote.source};
-    }
-
-    // 找 <= targetDate 的最近一根日线
-    const eligible = bars.filter((b) => b.date <= targetDate);
-    const chosen = eligible.length ? eligible[eligible.length - 1] : bars[bars.length - 1];
-    const recentWindow = eligible.slice(-22);
-    const periodHigh = recentWindow.length
-      ? Math.max(...recentWindow.map((b) => b.high))
-      : chosen.high;
+    // 观察日必须精确匹配；不以临近日期、最新行情或兜底值替代。
+    const chosen = bars.find((bar) => bar.date === targetDate);
+    if (!chosen) return null;
+    const recentWindow = bars.filter((bar) => bar.date <= targetDate).slice(-22);
+    const periodHigh = Math.max(...recentWindow.map((b) => b.high));
     return {close: chosen.close, periodHigh: round2(periodHigh), source: 'yahoo'};
   }
 

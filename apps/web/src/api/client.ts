@@ -9,6 +9,8 @@ import type {
   DailyQuoteItem,
   DataScope,
   DelistReason,
+  DeskRevenuePage,
+  DeskRevenueQuery,
   EndClient,
   ExportColumnConfig,
   ExportFieldDef,
@@ -58,7 +60,50 @@ export interface BootstrapPayload {
   positions: LifecyclePosition[];
 }
 
+export interface WorkspaceSummary {
+  badges: {
+    pendingBuyerOrders: number;
+    pendingDeskRfqs: number;
+    pendingDeskOrders: number;
+    pendingIssuerRfqs: number;
+    pendingIssuerOrders: number;
+  };
+  counts: {
+    rfqs: number;
+    orders: number;
+    positions: number;
+    positionsActive: number;
+    positionsKi: number;
+  };
+}
+
+export interface OrderListStats {
+  total: number;
+  pendingApproval: number;
+  pendingLastLook: number;
+  repriced: number;
+  lastLookGroup: number;
+  pendingFlow: number;
+  confirmed: number;
+  tsConfirmed: number;
+  settled: number;
+  activeDone: number;
+  readyFixing: number;
+  rejected: number;
+}
+
+export interface PositionListStats {
+  total: number;
+  active: number;
+  closed: number;
+  knockedOut: number;
+  ki: number;
+  notional: number;
+}
+
 export interface HealthPayload {
+  demoFeatures?: boolean;
+  env?: string;
   ok: boolean;
   db: string;
   redis: string;
@@ -257,11 +302,35 @@ export const api = {
   resetUserTotp: (id: string) =>
     request<{ok: boolean}>(`/users/${encodeURIComponent(id)}/reset-2fa`, {method: 'POST'}),
 
-  listAuditLogs: (limit = 100) => request<AuditLogRecord[]>(`/audit-logs?limit=${limit}`),
+  listAuditLogs: (params: {limit?: number; page?: number; keyword?: string; action?: string; targetType?: string; actorSide?: string} | number = 100) => {
+    const qs = new URLSearchParams();
+    if (typeof params === 'number') {
+      qs.set('limit', String(params));
+    } else {
+      if (params.limit) qs.set('limit', String(params.limit));
+      if (params.page) qs.set('page', String(params.page));
+      if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim());
+      if (params.action?.trim()) qs.set('action', params.action.trim());
+      if (params.targetType?.trim()) qs.set('targetType', params.targetType.trim());
+      if (params.actorSide?.trim()) qs.set('actorSide', params.actorSide.trim());
+    }
+    return request<{
+      items: AuditLogRecord[];
+      total: number;
+      page: number;
+      pageSize: number;
+      totalPages: number;
+    }>(`/audit-logs?${qs.toString()}`);
+  },
 
   // ======================== System ========================
   health: () => request<HealthPayload>('/health', {}, false),
-  bootstrap: () => request<BootstrapPayload>('/bootstrap'),
+  createEventsTicket: () =>
+    request<{ticket: string; expiresIn: number}>('/events/ticket', {method: 'POST'}),
+  /** mode=workspace：壳层数据（默认）；mode=full：兼容 E2E 全量快照 */
+  bootstrap: (mode: 'workspace' | 'full' = 'workspace') =>
+    request<BootstrapPayload>(`/bootstrap?mode=${mode}`),
+  workspaceSummary: () => request<WorkspaceSummary>('/workspace/summary'),
   resetAll: () => request<BootstrapPayload>('/system/reset', {method: 'POST'}),
 
   // ======================== Catalog ========================
@@ -282,7 +351,9 @@ export const api = {
     roleType: OrgRoleType;
     buyerType?: BuyerOrgType;
     dailyRfqLimit?: number;
+    orderApprovalEnabled?: boolean;
     approvalThresholdUsd?: number;
+    buyerBusinessModules?: Organization['buyerBusinessModules'];
     creditLimitUsd?: number;
     creditRating?: string;
     quoteChannel?: IssuerQuoteChannel;
@@ -308,7 +379,9 @@ export const api = {
       shortCode?: string;
       buyerType?: BuyerOrgType;
       dailyRfqLimit?: number;
+      orderApprovalEnabled?: boolean;
       approvalThresholdUsd?: number;
+      buyerBusinessModules?: Organization['buyerBusinessModules'];
       creditLimitUsd?: number;
       creditRating?: string;
       quoteChannel?: IssuerQuoteChannel;
@@ -704,7 +777,7 @@ export const api = {
     posId: string,
     body?: {asOfDate?: string; forceNextPeriod?: boolean; spotOverrides?: Record<string, number>},
   ) =>
-    request<{position: LifecyclePosition; generatedEventsCount: number}>(
+    request<{position: LifecyclePosition; generatedEventsCount: number; missingDate?: string}>(
       `/positions/${encodeURIComponent(posId)}/evaluate-market`,
       {method: 'POST', body: JSON.stringify(body || {})},
     ),
@@ -715,16 +788,17 @@ export const api = {
       scannedActiveCount: number;
       evaluatedPositions: number;
       generatedEventsCount: number;
+      missingDataCount: number;
       details: Array<{positionId: string; code: string; generated: number; status: string}>;
     }>('/positions/run-batch', {
       method: 'POST',
       body: JSON.stringify(asOfDate ? {asOfDate} : {}),
     }),
 
-  observePosition: (posId: string, observedPricePct: number, date: string) =>
+  observePosition: (posId: string, observedPricePct: number, date: string, sourceRef: string, periodHighPct?: number) =>
     request<LifecyclePosition>(`/positions/${encodeURIComponent(posId)}/observe`, {
       method: 'POST',
-      body: JSON.stringify({observedPricePct, date}),
+      body: JSON.stringify({observedPricePct, date, sourceRef, periodHighPct}),
     }),
 
   // ======================== Paginated Query & Custom Export ========================
@@ -752,7 +826,18 @@ export const api = {
       total: number;
       page: number;
       pageSize: number;
-      stats: {total: number; pending: number; quoted: number; ordered: number};
+      totalPages: number;
+      stats: {
+        total: number;
+        pending: number;
+        submitted: number;
+        inquiring: number;
+        released: number;
+        quoted: number;
+        ordered: number;
+        expired: number;
+        closed: number;
+      };
     }>(`/rfqs?${qs.toString()}`);
   },
 
@@ -778,7 +863,44 @@ export const api = {
       total: number;
       page: number;
       pageSize: number;
+      totalPages: number;
+      stats: OrderListStats;
     }>(`/orders?${qs.toString()}`);
+  },
+
+  queryDeskRevenue: (params: DeskRevenueQuery, signal?: AbortSignal) => {
+    const qs = new URLSearchParams();
+    if (params.page !== undefined) qs.set('page', String(params.page));
+    if (params.pageSize !== undefined) qs.set('pageSize', String(params.pageSize));
+    if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim());
+    if (params.currency) qs.set('currency', params.currency);
+    if (params.status) qs.set('status', params.status);
+    if (params.dateFrom) qs.set('dateFrom', params.dateFrom);
+    if (params.dateTo) qs.set('dateTo', params.dateTo);
+    return request<DeskRevenuePage>(`/finance/revenue?${qs}`, {signal});
+  },
+
+  queryPositions: (params: {
+    page?: number;
+    pageSize?: number;
+    keyword?: string;
+    status?: string;
+    endClientId?: string;
+  }) => {
+    const qs = new URLSearchParams();
+    if (params.page) qs.set('page', String(params.page));
+    if (params.pageSize) qs.set('pageSize', String(params.pageSize));
+    if (params.keyword?.trim()) qs.set('keyword', params.keyword.trim());
+    if (params.status && params.status !== 'all') qs.set('status', params.status);
+    if (params.endClientId) qs.set('endClientId', params.endClientId);
+    return request<{
+      items: LifecyclePosition[];
+      total: number;
+      page: number;
+      pageSize: number;
+      totalPages: number;
+      stats: PositionListStats;
+    }>(`/positions?${qs.toString()}`);
   },
 
   listExportTemplates: (module: ExportModule) =>

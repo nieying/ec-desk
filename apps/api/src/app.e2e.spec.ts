@@ -2,10 +2,19 @@ import 'reflect-metadata';
 import {INestApplication} from '@nestjs/common';
 import {Test} from '@nestjs/testing';
 import request from 'supertest';
-import {afterAll, beforeAll, describe, expect, it} from 'vitest';
+import {createHash} from 'node:crypto';
+import {afterAll, beforeAll, describe, expect, it, vi} from 'vitest';
 import {AppModule} from './app.module';
+import {AuditService} from './common/audit.service';
+import {buildSessionFromUser} from './common/session';
+import {EventsService} from './infra/events.service';
+import {PrismaService} from './infra/prisma.service';
+import {workspaceKeys} from './infra/workspace-revisions';
+import {AuthService} from './modules/auth/auth.service';
 import {generateTotpCode} from './modules/auth/crypto.util';
+import {ExportService} from './modules/export/export.service';
 import {DEFAULT_SEED_PASSWORD, SeedService} from './modules/system/seed.service';
+import {EventsController} from './modules/system/events.controller';
 
 describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreSQL E2E)', () => {
   let app: INestApplication;
@@ -46,6 +55,226 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
     await seed.resetDatabase();
     await app.close();
   });
+
+  it('工作台票据跨实例一次性兑换；询价回滚无信号，回价只触达实际参与方', async () => {
+    const desk = await loginAs('admin@easyconnect.io');
+    const buyer = await loginAs('admin@helvetia-eam.ch');
+    const issuer = await loginAs('quoter@jpmorgan.com');
+    const prisma = app.get(PrismaService);
+    const audit = app.get(AuditService);
+    const instanceA = app.get(EventsService);
+    const instanceB = new EventsService(prisma);
+    const controllerB = new EventsController(instanceB, app.get(AuthService));
+    const ticketFor = async (token: string) => {
+      const {body} = await request(app.getHttpServer()).post('/api/events/ticket')
+        .set('Authorization', `Bearer ${token}`).expect(201);
+      return body.ticket as string;
+    };
+    const raceTicket = await ticketFor(desk.token);
+    const race = await Promise.all([instanceA.consumeTicket(raceTicket), instanceB.consumeTicket(raceTicket)]);
+    expect(race.filter(Boolean)).toHaveLength(1);
+    const expired = await ticketFor(desk.token);
+    await prisma.workspaceTicket.update({
+      where: {hash: createHash('sha256').update(expired).digest('hex')},
+      data: {expiresAt: new Date(0)},
+    });
+    await expect(controllerB.stream(expired)).rejects.toMatchObject({status: 401});
+    const revoked = await loginAs('admin@easyconnect.io');
+    const revokedTicket = await ticketFor(revoked.token);
+    await request(app.getHttpServer()).post('/api/auth/logout').set('Cookie', revoked.cookie).expect(201);
+    await expect(controllerB.stream(revokedTicket)).rejects.toMatchObject({status: 401});
+
+    const {id: _id, code: _code, seq: _seq, ...template} = await prisma.rfqRequest.findUniqueOrThrow({where: {id: 'rfq-101'}});
+    const rfqId = 'rfq-stage3-signal-test';
+    const quoteId = 'quote-stage3-signal-test';
+    await prisma.rfqRequest.create({data: {
+      ...template, id: rfqId, code: 'RFQ-STAGE3-SIGNAL', buyerOrgId: buyer.user.orgId,
+      releasedQuoteId: null, status: 'inquiring', issuerQuotes: {create: {
+        id: quoteId, issuerOrgId: issuer.user.orgId, issuerName: issuer.user.orgName, status: 'pending', updatedAt: '2026-01-01',
+      }},
+    }});
+
+    const deskEvents = vi.fn();
+    const buyerEvents = vi.fn();
+    const issuerEvents = vi.fn();
+    const unrelated = vi.fn();
+    const otherAdvisor = vi.fn();
+    try {
+      (await controllerB.stream(await ticketFor(desk.token))).subscribe(deskEvents);
+      (await controllerB.stream(await ticketFor(buyer.token))).subscribe(buyerEvents);
+      (await controllerB.stream(await ticketFor(issuer.token))).subscribe(issuerEvents);
+      const foreign = workspaceKeys({...buyer.user, orgId: 'other-org'});
+      const otherClient = workspaceKeys({...buyer.user, linkedEndClientId: 'unrelated-client'});
+      instanceB.subscribe(foreign, async () => foreign).subscribe(unrelated);
+      instanceB.subscribe(otherClient, async () => otherClient).subscribe(otherAdvisor);
+      // 确认两个实例的订阅基线就绪，再开始写入。
+      await vi.waitFor(() => {
+        for (const mock of [deskEvents, buyerEvents, issuerEvents, unrelated, otherAdvisor]) expect(mock).toHaveBeenCalledOnce();
+      }, {timeout: 3000});
+      const before = await prisma.workspaceRevision.findMany({orderBy: {key: 'asc'}});
+      await expect(prisma.$transaction(async tx => {
+        await tx.rfqRequest.update({where: {id: rfqId}, data: {status: 'released'}});
+        await audit.record(tx, buildSessionFromUser(desk.user), 'RFQ_RELEASE', 'rfq', rfqId, '必须回滚');
+        throw new Error('forced rollback');
+      })).rejects.toThrow('forced rollback');
+      expect(await prisma.workspaceRevision.findMany({orderBy: {key: 'asc'}})).toEqual(before);
+      expect(await prisma.auditLog.count({where: {targetId: rfqId}})).toBe(0);
+      expect((await prisma.rfqRequest.findUniqueOrThrow({where: {id: rfqId}})).status).toBe('inquiring');
+
+      await prisma.$transaction(async tx => {
+        await tx.issuerQuote.update({where: {id: quoteId}, data: {status: 'quoted', nakedValue: 9}});
+        await audit.record(tx, buildSessionFromUser(issuer.user), 'ISSUER_REPLY', 'issuer_quote', quoteId, 'internal');
+      });
+      await vi.waitFor(() => {
+        for (const mock of [deskEvents, issuerEvents]) {
+          expect(mock).toHaveBeenNthCalledWith(2, {data: {type: 'workspace.changed', domains: ['rfq']}});
+        }
+      }, {timeout: 3000});
+      expect(buyerEvents).toHaveBeenCalledOnce();
+      await prisma.$transaction(async tx => {
+        await tx.rfqRequest.update({where: {id: rfqId}, data: {status: 'released', releasedQuoteId: quoteId}});
+        await tx.issuerQuote.update({where: {id: quoteId}, data: {status: 'released', clientPrice: 8}});
+        await audit.record(tx, buildSessionFromUser(desk.user), 'RFQ_RELEASE', 'rfq', rfqId, 'client price ready');
+      });
+      await vi.waitFor(() => {
+        expect(buyerEvents).toHaveBeenNthCalledWith(2, {data: {type: 'workspace.changed', domains: ['rfq']}});
+      }, {timeout: 3000});
+      expect(unrelated).toHaveBeenCalledOnce();
+      expect(otherAdvisor).toHaveBeenCalledOnce();
+    } finally {
+      instanceB.onModuleDestroy();
+      await prisma.rfqRequest.delete({where: {id: rfqId}});
+    }
+  }, 15_000);
+
+  it('并发批准同一跟单申请只创建一笔有审计记录的订单', async () => {
+    const desk = await loginAs('admin@easyconnect.io');
+    const prisma = app.get(PrismaService);
+    const {id: _id, code: _code, seq: _seq, ...template} =
+      await prisma.marketplaceListing.findUniqueOrThrow({where: {id: 'lst-201'}});
+    const listingId = 'listing-stage3-race';
+    const joinId = 'join-stage3-race';
+    await prisma.marketplaceListing.create({data: {
+      ...template, id: listingId, code: 'MKT-STAGE3-RACE', status: 'active', joins: {create: {
+        id: joinId, buyerOrgId: 'org-eam-1', buyerOrgName: 'Helvetia EAM', endClientId: 'ec-1',
+        amount: 200_000, units: 2, lockedNotePrice: 99, status: 'pending', createdAt: template.createdAt,
+      }},
+    }});
+    try {
+      const approve = () => request(app.getHttpServer())
+        .post(`/api/listings/${listingId}/joins/${joinId}/review`)
+        .set('Authorization', `Bearer ${desk.token}`).send({decision: 'accept'});
+      const responses = await Promise.all([approve(), approve()]);
+      expect(responses.filter(r => r.status === 201)).toHaveLength(1);
+      expect([400, 409]).toContain(responses.find(r => r.status !== 201)?.status);
+      const orders = await prisma.tradeOrder.findMany({where: {listingId}});
+      expect(orders).toHaveLength(1);
+      expect((await prisma.joinOrder.findUniqueOrThrow({where: {id: joinId}})).orderId).toBe(orders[0].id);
+      expect(await prisma.auditLog.count({where: {action: 'ORDER_CREATE_MARKETPLACE', targetId: orders[0].id}})).toBe(1);
+    } finally {
+      await prisma.tradeOrder.deleteMany({where: {listingId}});
+      await prisma.marketplaceListing.delete({where: {id: listingId}});
+    }
+  });
+
+  it('询价在可见全集内分页和检索，超过旧 5000 条窗口仍可查到历史记录', async () => {
+    const desk = await loginAs('admin@easyconnect.io');
+    const buyer = await loginAs('admin@helvetia-eam.ch');
+    const advisor = await loginAs('alice.pm@helvetia-eam.ch');
+    const issuer = await loginAs('quoter@jpmorgan.com');
+    const prisma = app.get(PrismaService);
+    const prefix = 'stage3-rfq-ledger-';
+    const {id: _id, code: _code, seq: _seq, ...template} =
+      await prisma.rfqRequest.findUniqueOrThrow({where: {id: 'rfq-101'}});
+    const old = {
+      ...template, id: `${prefix}old`, code: 'RFQ-STAGE3-OLD', buyerOrgId: buyer.user.orgId,
+      endClientId: 'ec-1', endClientName: 'CustomerOnly-Stage3', discloseEndClient: false, releasedQuoteId: null,
+      underlying: null, terms: {underlying: 'OlderSymbol.XY'}, status: 'released', createdAt: '2021-08-03 15:10',
+    };
+    const get = (token: string, filters: Record<string, string | number>) => request(app.getHttpServer())
+      .get('/api/rfqs').set('Authorization', `Bearer ${token}`).query(filters).expect(200);
+    const initial = await get(desk.token, {pageSize: 1});
+    try {
+      await prisma.rfqRequest.create({data: {...old, issuerQuotes: {create: [
+        {id: `${prefix}jpm`, issuerOrgId: issuer.user.orgId, issuerName: 'OwnBank-Stage3', status: 'quoted', updatedAt: '2021-08-03'},
+        {id: `${prefix}other`, issuerOrgId: 'org-gs', issuerName: 'Competitor-Stage3', status: 'quoted', updatedAt: '2021-08-03'},
+      ]}}});
+      for (let i = 0; i < 5001; i += 250) {
+        await prisma.rfqRequest.createMany({data: Array.from({length: Math.min(250, 5001 - i)}, (_, j) => ({
+          ...old, id: `${prefix}${i + j}`, code: `RFQ-STAGE3-NEW-${i + j}`, buyerOrgId: 'org-pb-2',
+          underlying: 'NEW.XY', terms: {underlying: 'NEW.XY'}, status: 'submitted',
+        }))});
+      }
+
+      const prefiltered = await get(desk.token, {keyword: 'oldERsymbol.xy', status: 'released', dateTo: '2021-08-03', pageSize: 1});
+      expect(prefiltered.body.items.map((row: {id: string}) => row.id)).toEqual([old.id]);
+      expect(prefiltered.body.total).toBe(1);
+      expect(prefiltered.body.stats.total).toBe(initial.body.stats.total + 5002);
+      expect(prefiltered.body.stats.submitted).toBe(initial.body.stats.submitted + 5001);
+      expect(prefiltered.body.stats.released).toBe(initial.body.stats.released + 1);
+      expect(prefiltered.body.stats).toEqual(expect.objectContaining({
+        inquiring: expect.any(Number), expired: expect.any(Number), closed: expect.any(Number),
+      }));
+      const unfiltered = await get(desk.token, {page: 2, pageSize: 1});
+      expect(unfiltered.body.items[0].code).toBe('RFQ-STAGE3-NEW-4999');
+      expect(unfiltered.body.stats).toEqual(prefiltered.body.stats);
+      const covered = await app.get(ExportService).queryRfqs(buildSessionFromUser({
+        ...desk.user, dataScope: 'covered_orgs', coveredOrgIds: [buyer.user.orgId],
+      }), {keyword: 'NEW.XY'});
+      expect(covered.total).toBe(0);
+      expect(covered.stats.total).toBeLessThan(prefiltered.body.stats.total);
+      const emptyScope = await app.get(ExportService).queryRfqs(buildSessionFromUser({
+        ...desk.user, dataScope: 'covered_orgs', coveredOrgIds: [],
+      }), {});
+      expect(emptyScope).toMatchObject({items: [], total: 0, page: 1, stats: {total: 0}});
+      const linked = (linkedEndClientId: string) => app.get(ExportService).queryRfqs(buildSessionFromUser({
+        ...buyer.user, linkedEndClientId,
+      }), {keyword: 'OlderSymbol.XY', page: 100, pageSize: 1});
+      expect(await linked('ec-1')).toMatchObject({items: [{id: old.id}], total: 1, page: 1});
+      expect(await linked('different-client')).toMatchObject({items: [], total: 0, page: 1});
+      expect((await get(buyer.token, {keyword: 'NEW.XY'})).body.total).toBe(0);
+      expect((await get(advisor.token, {keyword: 'OlderSymbol.XY'})).body.total).toBe(1);
+      const ownerRows = [
+        {endClientId: '', createdByUserId: advisor.user.id},
+        {endClientId: '', createdByUserId: buyer.user.id},
+        {endClientId: '', createdByUserId: null},
+        {endClientId: 'ec-2', createdByUserId: advisor.user.id},
+      ];
+      await prisma.rfqRequest.createMany({data: ownerRows.map((row, i) => ({
+        ...old, ...row, id: `${prefix}owner-${i}`, code: `RFQ-STAGE3-OWNER-${i}`,
+      }))});
+      expect((await get(advisor.token, {keyword: 'RFQ-STAGE3-OWNER'})).body.items.map((row: {id: string}) => row.id))
+        .toEqual([`${prefix}owner-2`, `${prefix}owner-0`]);
+      expect((await get(buyer.token, {keyword: 'RFQ-STAGE3-OWNER'})).body.total).toBe(4);
+      expect((await get(issuer.token, {keyword: 'RFQ-STAGE3-OWNER'})).body.total).toBe(0);
+      await prisma.rfqRequest.deleteMany({where: {id: {startsWith: `${prefix}owner-`}}});
+      for (const [token, keyword] of [[buyer.token, 'OwnBank-Stage3'], [issuer.token, 'CustomerOnly-Stage3'], [issuer.token, 'Competitor-Stage3']]) {
+        expect((await get(token, {keyword})).body.total).toBe(0);
+      }
+      expect((await get(issuer.token, {keyword: 'ownbank-stage3'})).body.items[0].issuerQuotes).toHaveLength(1);
+      expect((await get(buyer.token, {keyword: 'OlderSymbol.XY', onlyQuotable: 'true'})).body.total).toBe(0);
+      await prisma.issuerQuote.update({where: {id: `${prefix}jpm`}, data: {status: 'released', clientPrice: null}});
+      expect((await get(buyer.token, {keyword: 'OwnBank-Stage3'})).body.total).toBe(0);
+      await prisma.$executeRaw`UPDATE "IssuerQuote" SET "clientPrice" = 'NaN'::float8 WHERE id = ${`${prefix}jpm`}`;
+      expect((await get(buyer.token, {keyword: 'OlderSymbol.XY', onlyQuotable: 'true'})).body.total).toBe(0);
+      expect((await get(buyer.token, {keyword: 'OlderSymbol.XY'})).body.items[0].issuerQuotes).toHaveLength(0);
+      await prisma.issuerQuote.update({where: {id: `${prefix}jpm`}, data: {status: 'released', clientPrice: 0}});
+      const valid = await get(buyer.token, {keyword: 'OwnBank-Stage3', onlyQuotable: 'true'});
+      expect(valid.body.total).toBe(1);
+      expect(valid.body.items[0].issuerQuotes).toEqual([expect.objectContaining({clientPrice: 0})]);
+      await request(app.getHttpServer()).get('/api/rfqs').set('Authorization', `Bearer ${desk.token}`)
+        .query({dateTo: '2021-02-30'}).expect(400);
+      const download = (filters?: {keyword: string}, ids?: string[], token = desk.token) => request(app.getHttpServer()).post('/api/exports/download')
+        .set('Authorization', `Bearer ${token}`)
+        .send({module: 'rfq', format: 'csv', columns: [{key: 'code', label: '询价编号'}], filters, ids});
+      await download({keyword: 'OlderSymbol.XY'}).expect(201).expect('X-Export-Row-Count', '1');
+      await download(undefined, [old.id, `${prefix}0`], buyer.token).expect(201).expect('X-Export-Row-Count', '1');
+      await download(undefined, []).expect(201).expect('X-Export-Row-Count', '0');
+      await download().expect(400);
+    } finally {
+      await prisma.rfqRequest.deleteMany({where: {id: {startsWith: prefix}}});
+    }
+  }, 15_000);
 
   it('未登录访问受保护接口返回 401，且伪造 x-ec-side Header 完全无效', async () => {
     // 公开健康检查放行
@@ -387,7 +616,7 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       .get('/api/audit-logs?limit=20')
       .set('Authorization', `Bearer ${admin.token}`)
       .expect(200);
-    expect(logs.body.some((l: {action: string; actorEmail?: string}) => l.action === 'LIFECYCLE_OBS' && l.actorEmail === 'quoter@jpmorgan.com')).toBe(true);
+    expect(logs.body.items.some((l: {action: string; actorEmail?: string}) => l.action === 'LIFECYCLE_OBS' && l.actorEmail === 'quoter@jpmorgan.com')).toBe(true);
   });
 
   it('每日报价下单投顾客户归属校验 & 线下补录客户机构一致性校验', async () => {
@@ -1344,7 +1573,7 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       .get('/api/audit-logs?limit=30')
       .set('Authorization', `Bearer ${deskAdmin.token}`)
       .expect(200);
-    const actions = new Set(logs.body.map((l: {action: string}) => l.action));
+    const actions = new Set(logs.body.items.map((l: {action: string}) => l.action));
     expect(actions.has('ROLE_CREATE')).toBe(true);
     expect(actions.has('ROLE_UPDATE')).toBe(true);
     expect(actions.has('ROLE_RESET')).toBe(true);
@@ -1954,6 +2183,22 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
     expect(eval1.body.position.paidCouponAmount).toBe(10_000);
 
     // 5. 模拟第 2 期行情反弹至 105% -> 触发敲出提前结束
+    const prisma = app.get(PrismaService);
+    expect(await prisma.lifecyclePosition.findUnique({where: {id: posId}}))
+      .toMatchObject({currentPeriod: 0, kiTriggered: false, paidCouponAmount: 0, status: 'active'});
+    const missing = await request(app.getHttpServer())
+      .post(`/api/positions/${posId}/evaluate-market`)
+      .set('Authorization', `Bearer ${deskAdmin.token}`)
+      .send({asOfDate: '2026-12-30', forceNextPeriod: true})
+      .expect(201);
+    expect(missing.body).toMatchObject({missingDate: '2026-12-28', generatedEventsCount: 0});
+
+    await request(app.getHttpServer())
+      .post(`/api/positions/${posId}/observe`)
+      .set('Authorization', `Bearer ${deskAdmin.token}`)
+      .send({date: '2026-12-28', observedPricePct: 65, sourceRef: 'CALC-OBS-01'})
+      .expect(201);
+
     const eval2 = await request(app.getHttpServer())
       .post(`/api/positions/${posId}/evaluate-market`)
       .set('Authorization', `Bearer ${deskAdmin.token}`)
@@ -1968,6 +2213,8 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       .expect(201);
     expect(eval2.body.position.status).toBe('knocked_out');
     expect(eval2.body.position.nextObservationDate).toBe('已结束');
+    expect(await prisma.lifecyclePosition.findUnique({where: {id: posId}}))
+      .toMatchObject({currentPeriod: 1, kiTriggered: true, paidCouponAmount: 10_000, status: 'active'});
 
     // 6. 买方无权调用全量跑批 (403)，分销台可正常跑批 (201)
     await request(app.getHttpServer())
@@ -1982,6 +2229,103 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       .send({asOfDate: '2026-12-02'})
       .expect(201);
     expect(batchRes.body.scannedActiveCount).toBeGreaterThanOrEqual(0);
+  });
+
+  it('正式 RFQ 交易：凭证门槛、原子审计、并发起息及官方观察幂等', async () => {
+    const buyer = await loginAs('admin@helvetia-eam.ch');
+    const desk = await loginAs('admin@easyconnect.io');
+    const issuer = await loginAs('quoter@jpmorgan.com');
+    const prisma = app.get(PrismaService);
+    const sys = request(app.getHttpServer());
+    const auth = (token: string) => `Bearer ${token}`;
+    // 用真实 RFQ 下单命令；只为本测试复制一个已释放询价，不依赖外部行情或投行模拟。
+    const fixture = await prisma.rfqRequest.findFirstOrThrow({
+      where: {buyerOrgId: 'org-eam-1', issuerQuotes: {some: {issuerOrgId: 'org-jpm', status: 'released'}}},
+      include: {issuerQuotes: {where: {issuerOrgId: 'org-jpm', status: 'released'}, take: 1}},
+    });
+    const {issuerQuotes: [fixtureQuote], seq: _seq, ...rfq} = fixture;
+    const {id: _quoteId, rfqId: _rfqId, ...quote} = fixtureQuote;
+    const rfqId = 'rfq-test-production-chain';
+    const quoteId = 'quote-test-production-chain';
+    const terms = {...rfq.terms as object, underlying: 'NVDA.US', tenor: '2', observationFrequency: '1', ko: '100'};
+    await prisma.rfqRequest.create({data: {
+      ...rfq, id: rfqId, code: 'RFQ-PROD-CHAIN', status: 'released', releasedQuoteId: quoteId,
+      productCode: 'FCN', terms, underlying: 'NVDA.US',
+      issuerQuotes: {create: {...quote, id: quoteId, validUntil: null}},
+    }});
+
+    const priorDemo = process.env.EC_DEMO_FEATURES;
+    process.env.EC_DEMO_FEATURES = 'false';
+    try {
+      const attempts = await Promise.all([0, 1].map(() => sys.post('/api/orders/from-rfq')
+        .set('Authorization', auth(buyer.token)).send({rfqId, quoteId, endClientId: 'ec-1', notional: 1_500_000})));
+      const placed = attempts.find((response) => response.status === 201);
+      expect(attempts.filter((response) => response.status === 201)).toHaveLength(1);
+      expect(attempts.every((response) => [201, 400, 409].includes(response.status))).toBe(true);
+      expect(await prisma.tradeOrder.count({where: {rfqId}})).toBe(1);
+      await sys.post(`/api/rfqs/${rfqId}/release`).set('Authorization', auth(desk.token)).send({quoteId, ufPercent: 1}).expect(409);
+      await sys.post(`/api/rfqs/${rfqId}/reask`).set('Authorization', auth(buyer.token)).send({}).expect(409);
+      const orderId = placed!.body.id as string;
+      const orderApi = `/api/orders/${orderId}`;
+      expect(placed!.body.status).toBe('pending_approval');
+      const approval = () => sys.post(`${orderApi}/approve`).set('Authorization', auth(buyer.token)).send({approved: true});
+      const approvals = await Promise.all([approval(), approval()]);
+      expect(approvals.filter((response) => response.status === 201)).toHaveLength(1);
+      expect(approvals.every((response) => [201, 400, 409].includes(response.status))).toBe(true);
+      expect(await prisma.auditLog.count({where: {targetId: orderId, action: 'ORDER_APPROVE'}})).toBe(1);
+      await sys.post(`${orderApi}/last-look`).set('Authorization', auth(issuer.token)).send({action: 'confirm'}).expect(201);
+      const settle = () => sys.post(`${orderApi}/settle`).set('Authorization', auth(desk.token)).send({});
+
+      await settle().expect(400);
+      const ts = {
+        isin: 'XS2999887799', fixingPrices: {'NVDA.US': 142.1234},
+        tradeDate: '2020-01-02', issueDate: '2020-01-03', finalValuationDate: '2020-03-05', maturityDate: '2020-03-09',
+        officialSchedule: [
+          {period: 1, scheduledDate: '2020-02-03', adjustedDate: '2020-02-05', koPct: 105},
+          {period: 2, scheduledDate: '2020-03-03', adjustedDate: '2020-03-05', koPct: 100},
+        ],
+        finalTsDocument: {name: 'final-ts.pdf', url: 'https://example.test/final-ts.pdf'},
+      };
+      const confirm = (body: object) => sys.post(`${orderApi}/confirm-ts`).set('Authorization', auth(issuer.token)).send(body);
+      await confirm({...ts, autoFetchMarketFixing: true}).expect(400);
+      await confirm({...ts, fixingPrices: {}}).expect(400);
+      await confirm({...ts, officialSchedule: ts.officialSchedule.slice(0, 1)}).expect(400);
+      await confirm({...ts, finalTsDocument: {name: 'placeholder.pdf'}}).expect(400);
+      await confirm(ts).expect(201);
+      await settle().expect(400);
+      const custodian = (body: object) => sys.patch(`${orderApi}/custodian`).set('Authorization', auth(desk.token)).send(body);
+      await custodian({status: 'confirmed', note: 'CUST-RECEIPT-01'}).expect(400);
+      await custodian({status: 'sent', note: 'CUST-SENT-01'}).expect(200);
+      await custodian({status: 'confirmed', note: 'CUST-RECEIPT-01'}).expect(200);
+
+      const failingAudit = vi.spyOn(app.get(AuditService), 'record').mockRejectedValueOnce(new Error('test audit failure'));
+      try {
+        await settle().expect(500);
+      } finally {
+        failingAudit.mockRestore();
+      }
+      expect(await prisma.tradeOrder.findUnique({where: {id: orderId}})).toMatchObject({status: 'ts_confirmed'});
+      expect(await prisma.lifecyclePosition.count({where: {orderId}})).toBe(0);
+
+      const [first, retry] = await Promise.all([settle().expect(201), settle().expect(201)]);
+      const posId = first.body.id;
+      expect(retry.body.id).toBe(posId);
+      expect(first.body).toMatchObject({initialPrice: 142.1234, nextObservationDate: '2020-02-05'});
+      await sys.post(`${orderApi}/settle`).set('Authorization', auth(desk.token)).send({isin: 'XS2999887800'}).expect(400);
+      expect(await prisma.auditLog.count({where: {targetId: orderId, action: 'ORDER_SETTLE'}})).toBe(1);
+      const observe = (body: object) => sys.post(`/api/positions/${posId}/observe`).set('Authorization', auth(issuer.token)).send(body);
+      const reading = {date: '2020-02-05', observedPricePct: 102, sourceRef: 'CALC-RECEIPT-01'};
+      await observe({...reading, date: '2020-02-03'}).expect(400);
+      await observe({...reading, sourceRef: ''}).expect(400);
+      const recorded = await Promise.all([observe(reading).expect(201), observe(reading).expect(201)]);
+      for (const result of recorded) expect(result.body).toMatchObject({status: 'active', currentPeriod: 1, nextObservationDate: '2020-03-05'});
+      await observe({...reading, observedPricePct: 103}).expect(409);
+      expect(await prisma.positionObservation.count({where: {positionId: posId}})).toBe(1);
+      expect(await prisma.auditLog.count({where: {targetId: posId, action: 'LIFECYCLE_OBS'}})).toBe(1);
+    } finally {
+      if (priorDemo === undefined) delete process.env.EC_DEMO_FEATURES;
+      else process.env.EC_DEMO_FEATURES = priorDemo;
+    }
   });
 
   it('订单全流程闭环：适当性/BestExec快照 -> 成交前改单与留痕 -> Last Look -> 录入Fixing/Final TS与官方日历 -> 托管推进 -> 起息继承', async () => {
@@ -2365,9 +2709,10 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       })
       .expect(201);
 
-    const quotes: Array<{id: string; contractMode?: string}> = rfqRes.body.issuerQuotes || [];
-    const ownQuote = quotes.find((q) => q.contractMode === 'own');
-    const platformQuote = quotes.find((q) => q.contractMode === 'platform');
+    const quotes: Array<{id: string; contractId?: string}> = rfqRes.body.issuerQuotes || [];
+    // 同一模式可能还有仅询价合约，不能依赖报价数组的数据库返回顺序。
+    const ownQuote = quotes.find((q) => q.contractId === 'ctr-eam-own');
+    const platformQuote = quotes.find((q) => q.contractId === 'ctr-eam-platform');
     expect(ownQuote).toBeTruthy();
     expect(platformQuote).toBeTruthy();
 
@@ -2582,5 +2927,70 @@ describe('S&P 生产认证、TOTP 2FA、多岗位 RBAC 与三边隔离 (PostgreS
       .delete(`/api/exports/templates/${createdTpl.body.id}`)
       .set('Authorization', `Bearer ${buyerAdmin.token}`)
       .expect(200);
+  });
+
+  it('workspace bootstrap 不拉全量列表；summary / rfqs / orders / positions 分页均返回 stats', async () => {
+    const buyer = await loginAs('alice.pm@helvetia-eam.ch');
+
+    const full = await request(app.getHttpServer())
+      .get('/api/bootstrap')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(Array.isArray(full.body.rfqs)).toBe(true);
+    expect(Array.isArray(full.body.orders)).toBe(true);
+    expect(Array.isArray(full.body.positions)).toBe(true);
+
+    const lite = await request(app.getHttpServer())
+      .get('/api/bootstrap?mode=workspace')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(lite.body.rfqs).toEqual([]);
+    expect(lite.body.orders).toEqual([]);
+    expect(lite.body.positions).toEqual([]);
+    expect(Array.isArray(lite.body.orgs)).toBe(true);
+    expect(lite.body.catalog).toBeTruthy();
+
+    const summary = await request(app.getHttpServer())
+      .get('/api/workspace/summary')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(summary.body.badges).toBeTruthy();
+    expect(typeof summary.body.counts.rfqs).toBe('number');
+    expect(typeof summary.body.counts.orders).toBe('number');
+    expect(typeof summary.body.counts.positions).toBe('number');
+
+    const rfqs = await request(app.getHttpServer())
+      .get('/api/rfqs?page=1&pageSize=5')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(rfqs.body.items.length).toBeLessThanOrEqual(5);
+    expect(rfqs.body.stats).toMatchObject({
+      total: expect.any(Number),
+      pending: expect.any(Number),
+      quoted: expect.any(Number),
+      ordered: expect.any(Number),
+    });
+    expect(rfqs.body.stats.total).toBeGreaterThanOrEqual(rfqs.body.total);
+
+    const orders = await request(app.getHttpServer())
+      .get('/api/orders?page=1&pageSize=5')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(orders.body.items.length).toBeLessThanOrEqual(5);
+    expect(orders.body.stats.total).toBeGreaterThanOrEqual(0);
+    expect(typeof orders.body.stats.pendingApproval).toBe('number');
+    expect(typeof orders.body.stats.readyFixing).toBe('number');
+
+    const positions = await request(app.getHttpServer())
+      .get('/api/positions?page=1&pageSize=5')
+      .set('Authorization', `Bearer ${buyer.token}`)
+      .expect(200);
+    expect(positions.body.items.length).toBeLessThanOrEqual(5);
+    expect(positions.body.stats).toMatchObject({
+      total: expect.any(Number),
+      active: expect.any(Number),
+      closed: expect.any(Number),
+      notional: expect.any(Number),
+    });
   });
 });

@@ -9,6 +9,10 @@
     "build": "pnpm --filter @ec-desk/shared build && pnpm --filter @ec-desk/web build && pnpm --filter @ec-desk/api build",
     "test": "pnpm --filter @ec-desk/shared test && pnpm --filter @ec-desk/api test",
     "test:shared": "pnpm --filter @ec-desk/shared test",
-    "test:api": "pnpm --filter @ec-desk/api test"
+    "test:api": "pnpm --filter @ec-desk/api test",
+    "test:e2e": "pnpm --filter @ec-desk/web test:e2e",
+    "test:e2e:buyer-modules": "pnpm --filter @ec-desk/web test:e2e:buyer-modules",
+    "typecheck:web": "pnpm --filter @ec-desk/web exec vue-tsc --noEmit",
+    "prisma:migrate": "pnpm --filter @ec-desk/api prisma:migrate"
   }
 }

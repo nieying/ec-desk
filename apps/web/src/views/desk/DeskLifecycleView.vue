@@ -15,7 +15,7 @@
           @click="runBatch"
         >
           <ActionIcon name="refresh" :size="13" />
-          <span>{{ batchRunning ? '全量行情跑批中…' : '一键行情巡检跑批' }}</span>
+          <span>{{ batchRunning ? '批量试算中…' : '批量行情试算' }}</span>
         </button>
       </div>
     </div>
@@ -23,19 +23,34 @@
     <MetricStrip
       :items="deskPosMetrics"
       :active-key="posFilter"
-      @select="posFilter = $event"
+      @select="onPosMetricSelect"
     />
 
     <PositionListPanel
       role="desk"
-      :positions="displayedPositions"
-      :loading="saas.backend.loading"
+      :positions="pagedPositions"
+      :loading="loadingPositions"
       :can-observe="auth.can('lifecycle:observe')"
       :eval-loading="evalLoading"
       @open-detail="detailPosId = $event"
       @eval-market="runMarketEval"
       @record-obs="runObs"
     />
+
+    <div class="rfq-pagination">
+      <span class="hint">共 {{ serverTotal }} 笔持仓，当前第 {{ page }} 页</span>
+      <el-pagination
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :page-sizes="[10, 20, 50]"
+        :total="serverTotal"
+        background
+        small
+        layout="sizes, prev, pager, next"
+        @current-change="fetchPositionPage"
+        @size-change="resetPageAndFetch"
+      />
+    </div>
 
     <PositionDetailDrawer
       :position="detailPos"
@@ -46,14 +61,16 @@
 </template>
 
 <script setup lang="ts">
-import {computed, reactive, ref} from 'vue';
+import {computed, onMounted, reactive, ref, watch} from 'vue';
 import {ElMessage} from 'element-plus';
+import {api, type PositionListStats} from '@/api/client';
 import ActionIcon from '@/components/ActionIcon.vue';
 import PositionDetailDrawer from '@/components/PositionDetailDrawer.vue';
 import PositionListPanel from '@/components/PositionListPanel.vue';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
 import {useAuthStore} from '@/stores/auth';
 import {useSaasStore} from '@/stores/saas';
+import type {LifecyclePosition} from '@ec-desk/shared';
 
 const auth = useAuthStore();
 const saas = useSaasStore();
@@ -63,46 +80,92 @@ const batchRunning = ref(false);
 const detailPosId = ref('');
 const posFilter = ref('all');
 
-const detailPos = computed(() => saas.positions.find((p) => p.id === detailPosId.value) ?? null);
+const loadingPositions = ref(false);
+const page = ref(1);
+const pageSize = ref(20);
+const serverTotal = ref(0);
+const pagedPositions = ref<LifecyclePosition[]>([]);
+const serverStats = reactive<PositionListStats>({
+  total: 0,
+  active: 0,
+  closed: 0,
+  knockedOut: 0,
+  ki: 0,
+  notional: 0,
+});
+
+const detailPos = computed(
+  () =>
+    pagedPositions.value.find((p) => p.id === detailPosId.value) ??
+    saas.positions.find((p) => p.id === detailPosId.value) ??
+    null,
+);
 
 const deskPosMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '全平台持仓', value: saas.positions.length, tone: 'neutral'},
+  {key: 'all', label: '全平台持仓', value: serverStats.total, tone: 'neutral'},
   {
     key: 'active',
     label: '存续中',
-    value: saas.positions.filter((p) => p.status === 'active').length,
+    value: serverStats.active,
     tone: 'teal',
     hint: '点击筛选存续观察中的持仓',
   },
   {
     key: 'knocked_out',
     label: '已提前敲出',
-    value: saas.positions.filter((p) => p.status === 'knocked_out').length,
+    value: serverStats.knockedOut,
     tone: 'indigo',
     hint: '自动结清本金与当期票息',
   },
   {
     key: 'ki',
     label: '已触发敲入',
-    value: saas.positions.filter((p) => p.kiTriggered).length,
+    value: serverStats.ki,
     tone: 'danger',
     hint: '点击筛选已触发敲入、需关注到期接股风险的持仓',
   },
 ]);
 
-const displayedPositions = computed(() =>
-  saas.positions.filter((p) => {
-    if (posFilter.value === 'active') return p.status === 'active';
-    if (posFilter.value === 'knocked_out') return p.status === 'knocked_out';
-    if (posFilter.value === 'ki') return Boolean(p.kiTriggered);
-    return true;
-  }),
-);
+let positionRequestVersion = 0;
+watch(() => saas.workspaceRevision.position, () => void fetchPositionPage());
 
-async function runObs(payload: {posId: string; level: number; date: string}) {
+async function fetchPositionPage() {
+  const request = ++positionRequestVersion;
+  loadingPositions.value = true;
   try {
-    await saas.recordObservation(payload.posId, payload.level, payload.date);
-    ElMessage.success('已记录观察日事件并自动推算下一交易日');
+    const res = await api.queryPositions({
+      page: page.value,
+      pageSize: pageSize.value,
+      status: posFilter.value,
+    });
+    if (request !== positionRequestVersion) return;
+    pagedPositions.value = res.items;
+    serverTotal.value = res.total;
+    Object.assign(serverStats, res.stats);
+  } catch {
+    if (request !== positionRequestVersion) return;
+    pagedPositions.value = saas.positions;
+    serverTotal.value = saas.positions.length;
+  } finally {
+    if (request === positionRequestVersion) loadingPositions.value = false;
+  }
+}
+
+function resetPageAndFetch() {
+  page.value = 1;
+  void fetchPositionPage();
+}
+
+function onPosMetricSelect(key: string) {
+  posFilter.value = key;
+  resetPageAndFetch();
+}
+
+async function runObs(payload: {posId: string; level: number; date: string; sourceRef: string; periodHighPct?: number}) {
+  try {
+    await saas.recordObservation(payload.posId, payload.level, payload.date, payload.sourceRef, payload.periodHighPct);
+    ElMessage.success('正式观察已入账');
+    await fetchPositionPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '推演失败');
   }
@@ -112,7 +175,8 @@ async function runMarketEval(id: string) {
   evalLoading[id] = true;
   try {
     const res = await saas.evaluatePositionWithMarket(id, {forceNextPeriod: true});
-    ElMessage.success(`已按股票行情自动评估并生成 ${res.generatedEventsCount} 条存续事件`);
+    if (res.missingDate) ElMessage.warning(`缺少 ${res.missingDate} 的观察行情，未入账`);
+    else ElMessage.info(`行情试算：预计 ${res.generatedEventsCount} 条事件，未入账`);
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '行情评估失败');
   } finally {
@@ -124,17 +188,15 @@ async function runBatch() {
   batchRunning.value = true;
   try {
     const res = await saas.runLifecycleBatch();
-    if (res.generatedEventsCount > 0) {
-      ElMessage.success(
-        `全量巡检完成：扫描 ${res.scannedActiveCount} 笔存续持仓，为 ${res.evaluatedPositions} 笔到期持仓生成 ${res.generatedEventsCount} 条事件`,
-      );
-    } else {
-      ElMessage.info(`全量巡检完成（基准日 ${res.asOfDate}）：共扫描 ${res.scannedActiveCount} 笔存续持仓，当前暂无新增到期观察日`);
-    }
+    ElMessage.info(`批量试算：扫描 ${res.scannedActiveCount} 笔，预计 ${res.generatedEventsCount} 条事件，${res.missingDataCount} 笔缺行情；未入账`);
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '批量跑批失败');
   } finally {
     batchRunning.value = false;
   }
 }
+
+onMounted(() => {
+  void fetchPositionPage();
+});
 </script>

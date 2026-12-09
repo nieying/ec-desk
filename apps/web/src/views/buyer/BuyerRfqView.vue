@@ -12,6 +12,7 @@
       </div>
       <div class="rfq-head-actions">
         <button
+          v-if="canExportRfq"
           class="ghost"
           type="button"
           data-testid="btn-open-rfq-export"
@@ -43,10 +44,20 @@
     <section class="card-panel">
       <div class="toolbar-row rfq-top-bar">
         <div class="sub-tabs">
-          <button type="button" :class="{on: rightTab === 'rfqs'}" @click="rightTab = 'rfqs'">
+          <button
+            v-if="hasRfqModule"
+            type="button"
+            :class="{on: rightTab === 'rfqs'}"
+            @click="rightTab = 'rfqs'"
+          >
             询价报价台账 ({{ serverTotal }})
           </button>
-          <button type="button" :class="{on: rightTab === 'daily'}" @click="rightTab = 'daily'">
+          <button
+            v-if="hasDailyModule"
+            type="button"
+            :class="{on: rightTab === 'daily'}"
+            @click="rightTab = 'daily'"
+          >
             晨间每日报价板 ({{ publishedDaily.length }})
           </button>
         </div>
@@ -164,7 +175,7 @@
         <div v-if="selectedRfqIds.length" class="rfq-bulk-bar">
           <span>已勾选 <strong>{{ selectedRfqIds.length }}</strong> 条询价记录</span>
           <div class="actions">
-            <button class="ghost btn-xs" type="button" @click="exportModalOpen = true">
+            <button v-if="canExportRfq" class="ghost btn-xs" type="button" @click="exportModalOpen = true">
               <ActionIcon name="download" :size="13" />
               <span>导出所选 {{ selectedRfqIds.length }} 条</span>
             </button>
@@ -272,7 +283,7 @@
                   <td class="rfq-ops-cell">
                     <div class="actions" style="justify-content: flex-end">
                       <button
-                        v-if="hasReleasedQuotes(rfq)"
+                        v-if="canShareRfq && hasReleasedQuotes(rfq)"
                         class="ghost btn-xs share-btn"
                         type="button"
                         data-testid="btn-share-quote-img"
@@ -309,8 +320,9 @@
                       <QuoteLadderPanel
                         v-if="rfq.issuerQuotes.length"
                         :rfq="rfq"
-                        :can-place-order="auth.can('order:create')"
-                        :can-create-listing="auth.can('marketplace:create')"
+                        :can-place-order="canPlaceFromRfq"
+                        :can-create-listing="canCreateListing"
+                        :can-share-quote="canShareRfq"
                         :quote-order-allowed="quoteOrderAllowed"
                         :can-order-fn="canOrder"
                         @place-order="openOrderDrawerFromRfq"
@@ -354,7 +366,7 @@
               </div>
               <div class="actions">
                 <button
-                  v-if="hasReleasedQuotes(rfq)"
+                  v-if="canShareRfq && hasReleasedQuotes(rfq)"
                   class="ghost btn-xs share-btn"
                   type="button"
                   @click="openShareModal(rfq)"
@@ -393,8 +405,9 @@
             <QuoteLadderPanel
               v-if="rfq.issuerQuotes.length"
               :rfq="rfq"
-              :can-place-order="auth.can('order:create')"
-              :can-create-listing="auth.can('marketplace:create')"
+              :can-place-order="canPlaceFromRfq"
+              :can-create-listing="canCreateListing"
+              :can-share-quote="canShareRfq"
               :quote-order-allowed="quoteOrderAllowed"
               :can-order-fn="canOrder"
               @place-order="openOrderDrawerFromRfq"
@@ -443,7 +456,7 @@
           </div>
           <div class="actions" style="margin-top: 10px">
             <button
-              v-if="auth.can('order:create')"
+              v-if="canPlaceFromDaily"
               class="teal-btn btn-sm"
               type="button"
               @click="openOrderDrawerFromDaily(dq)"
@@ -451,8 +464,10 @@
               配置下单要素并下单
             </button>
             <button
+              v-if="canShareRfq"
               class="ghost btn-sm share-btn"
               type="button"
+              data-testid="btn-daily-share-quote"
               @click="openDailyShareModal(dq)"
             >
               生成对客报价图
@@ -969,17 +984,23 @@ import ActionIcon from '@/components/ActionIcon.vue';
 import TableSkeleton from '@/components/TableSkeleton.vue';
 import QuoteLadderPanel from '@/components/QuoteLadderPanel.vue';
 import {
+  bestQuoteSummary as buildBestQuoteSummary,
   calcPhysicalSharesNotional,
   canBuyerOrderRfq,
   evaluateParamState,
+  formatShortTime,
   getAvailableOrderTypesForUnderlyings,
   getBestReleasedQuoteId,
   getOrderExecutionLabel,
+  hasReleasedQuotes,
+  isQuoteContractOrderable,
   isSettlementSelectableProduct,
   normalizeSettlementType,
   ORDER_CURRENCIES,
   parseUnderlyings,
   resolveOrderQuantityMode,
+  rfqStatusClass,
+  rfqStatusLabel,
   validateOrderBooking,
   type DailyQuoteItem,
   type IssuerQuote,
@@ -992,16 +1013,36 @@ import {
 import {useAuthStore} from '@/stores/auth';
 import {useCatalog} from '@/stores/catalog';
 import {useSaasStore} from '@/stores/saas';
+import {useBuyerModules} from '@/composables/useBuyerModules';
 import {api} from '@/api/client';
 
 const router = useRouter();
 const auth = useAuthStore();
 const catalog = useCatalog();
 const saas = useSaasStore();
+const {hasModule, hasFeature} = useBuyerModules();
 
-const canCreateRfq = computed(() => auth.can('rfq:create'));
+const hasRfqModule = computed(() => hasModule('rfq'));
+const hasDailyModule = computed(() => hasModule('daily'));
+const canCreateRfq = computed(() => auth.can('rfq:create') && hasFeature('rfq', 'create'));
+const canExportRfq = computed(() => hasFeature('rfq', 'export'));
+const canShareRfq = computed(() => hasFeature('rfq', 'share'));
+const canPlaceFromRfq = computed(
+  () => auth.can('order:create') && hasFeature('rfq', 'place_order') && hasModule('order'),
+);
+const canPlaceFromDaily = computed(
+  () => auth.can('order:create') && hasFeature('daily', 'place_order') && hasModule('order'),
+);
+const canCreateListing = computed(
+  () => auth.can('marketplace:create') && hasFeature('marketplace', 'create') && hasModule('marketplace'),
+);
 
-const rightTab = ref<'rfqs' | 'daily'>('rfqs');
+const rightTab = ref<'rfqs' | 'daily'>(hasModule('rfq') ? 'rfqs' : 'daily');
+watch([hasRfqModule, hasDailyModule], () => {
+  if (rightTab.value === 'rfqs' && !hasRfqModule.value && hasDailyModule.value) rightTab.value = 'daily';
+  if (rightTab.value === 'daily' && !hasDailyModule.value && hasRfqModule.value) rightTab.value = 'rfqs';
+});
+
 const viewMode = ref<'table' | 'cards'>(
   typeof window !== 'undefined' && window.innerWidth < 768 ? 'cards' : 'table',
 );
@@ -1115,7 +1156,11 @@ const somePageSelected = computed(() =>
   pagedRfqs.value.some((r) => selectedRfqIds.value.includes(r.id)),
 );
 
+let rfqRequestVersion = 0;
+watch(() => saas.workspaceRevision.rfq, () => void fetchRfqPage());
+
 async function fetchRfqPage() {
+  const request = ++rfqRequestVersion;
   loadingRfqs.value = true;
   try {
     const res = await api.queryRfqs({
@@ -1128,6 +1173,7 @@ async function fetchRfqPage() {
       dateTo: dateRange.value?.[1],
       onlyQuotable: filters.onlyQuotable,
     });
+    if (request !== rfqRequestVersion) return;
     pagedRfqs.value = res.items;
     serverTotal.value = res.total;
     serverStats.total = res.stats.total;
@@ -1140,6 +1186,7 @@ async function fetchRfqPage() {
       if (firstReleased) expandedRfqIds.value = [firstReleased.id];
     }
   } catch {
+    if (request !== rfqRequestVersion) return;
     // 兜底使用前端已同步数据
     pagedRfqs.value = saas.visibleRfqs;
     serverTotal.value = saas.visibleRfqs.length;
@@ -1148,7 +1195,7 @@ async function fetchRfqPage() {
     serverStats.pending = saas.visibleRfqs.filter((r) => ['submitted', 'inquiring'].includes(r.status)).length;
     serverStats.ordered = saas.visibleRfqs.filter((r) => r.status === 'ordered').length;
   } finally {
-    loadingRfqs.value = false;
+    if (request === rfqRequestVersion) loadingRfqs.value = false;
   }
 }
 
@@ -1200,33 +1247,12 @@ function toggleSelectAllPage() {
   }
 }
 
-function hasReleasedQuotes(rfq: RfqRequest): boolean {
-  return rfq.issuerQuotes.some((q) => q.status === 'released' && q.clientPrice != null);
-}
-
 function bestQuoteSummary(rfq: RfqRequest): {price: number; issuer: string} | null {
-  const released = rfq.issuerQuotes.filter((q) => q.status === 'released' && q.clientPrice != null);
-  if (!released.length) return null;
-  const bestId = bestQuoteId(rfq);
-  const picked = released.find((q) => q.id === bestId) || released[0];
-  return {
-    price: picked.clientPrice ?? 0,
-    issuer: saas.issuerLabel(picked.issuerOrgId, picked.issuerName),
-  };
-}
-
-function formatShortTime(ts?: string): string {
-  if (!ts) return '—';
-  const d = new Date(ts);
-  if (Number.isNaN(d.getTime())) return ts.slice(0, 16);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi}`;
+  return buildBestQuoteSummary(rfq, bestQuoteId(rfq), saas.issuerLabel);
 }
 
 function openShareModal(rfq: RfqRequest, quoteId?: string) {
+  if (!canShareRfq.value) return;
   shareDailyTarget.value = null;
   shareRfqTarget.value = rfq;
   shareInitialQuoteId.value = quoteId;
@@ -1234,6 +1260,7 @@ function openShareModal(rfq: RfqRequest, quoteId?: string) {
 }
 
 function openDailyShareModal(dq: DailyQuoteItem) {
+  if (!canShareRfq.value) return;
   shareRfqTarget.value = null;
   shareInitialQuoteId.value = undefined;
   shareDailyTarget.value = dq;
@@ -1418,9 +1445,11 @@ const quantitySectionTitle = computed(() => {
 });
 
 const approvalThresholdUsd = computed(() => saas.currentBuyerOrg?.approvalThresholdUsd ?? 1_000_000);
+const orderApprovalEnabled = computed(() => saas.currentBuyerOrg?.orderApprovalEnabled !== false);
 
 const willNeedApproval = computed(() => {
   if (!orderDraft.value || !bookingValidation.value.valid) return false;
+  if (!orderApprovalEnabled.value) return false;
   return (
     (approvalThresholdUsd.value > 0 && bookingValidation.value.finalNotional >= approvalThresholdUsd.value) ||
     orderDraft.value.productCode === 'STEP_SCN'
@@ -1725,10 +1754,7 @@ async function submitRfq() {
 }
 
 function quoteOrderAllowed(q: IssuerQuote): boolean {
-  if (!q.contractId) return true;
-  const ctr = saas.contracts.find((c) => c.id === q.contractId);
-  if (!ctr) return true;
-  return ctr.status === 'active' && ctr.allowOrder !== false;
+  return isQuoteContractOrderable(q, saas.contracts);
 }
 
 function canOrder(rfq: RfqRequest, quoteId?: string) {
@@ -1899,22 +1925,11 @@ async function confirmLaunchListing() {
 }
 
 function statusLabel(status: RfqStatus) {
-  const map: Record<RfqStatus, string> = {
-    submitted: '待分销台认领',
-    inquiring: '发行商比价中',
-    released: '对客价已释放',
-    ordered: '已转入订单',
-    expired: '报价已过期',
-    closed: '已关闭',
-  };
-  return map[status];
+  return rfqStatusLabel(status);
 }
 
 function statusClass(status: RfqStatus) {
-  if (status === 'released') return 'teal';
-  if (status === 'ordered') return 'ink';
-  if (status === 'inquiring') return 'amber';
-  return '';
+  return rfqStatusClass(status);
 }
 </script>
 

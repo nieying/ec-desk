@@ -27,10 +27,10 @@
     <MetricStrip
       :items="issuerOrderMetrics"
       :active-key="statusFilter"
-      @select="statusFilter = $event"
+      @select="onIssuerOrderMetricSelect"
     />
 
-    <TableSkeleton v-if="saas.backend.loading && !filteredOrders.length" mode="table" :rows="5" :cols="5" />
+    <TableSkeleton v-if="loadingOrders && !filteredOrders.length" mode="table" :rows="5" :cols="5" />
     <div v-else class="table-wrap">
       <table class="data-table">
         <thead>
@@ -116,7 +116,7 @@
                   <button class="ghost btn-sm" type="button" @click="doLastLook(ord.id, 'reprice')">重报</button>
                   <button class="ghost danger btn-sm" type="button" @click="doLastLook(ord.id, 'decline')">拒单</button>
                 </template>
-                <template v-else-if="(ord.status === 'confirmed' || ord.status === 'ts_confirmed') && !ord.isSplitParent && auth.can('order:settle')">
+                <template v-else-if="saas.backend.demoFeatures && (ord.status === 'confirmed' || ord.status === 'ts_confirmed') && !ord.isSplitParent && auth.can('order:settle')">
                   <el-input v-model="isinInputs[ord.id]" size="small" placeholder="ISIN (如 XS29...)" style="width: 155px" />
                   <button
                     class="solid btn-sm"
@@ -124,18 +124,33 @@
                     data-testid="btn-issuer-settle"
                     @click="issueNote(ord.id)"
                   >
-                    分配 ISIN 并起息
+                    演示起息
                   </button>
                 </template>
               </div>
               <div v-if="ord.isin" class="mono hint" style="margin-top: 3px">{{ ord.isin }}</div>
             </td>
           </tr>
-          <tr v-if="!filteredOrders.length">
+          <tr v-if="!filteredOrders.length && !loadingOrders">
             <td colspan="7" class="empty">本行暂无符合条件的订单</td>
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <div class="rfq-pagination">
+      <span class="hint">共 {{ serverTotal }} 笔订单，当前第 {{ page }} 页</span>
+      <el-pagination
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :page-sizes="[10, 20, 50]"
+        :total="serverTotal"
+        background
+        small
+        layout="sizes, prev, pager, next"
+        @current-change="fetchOrderPage"
+        @size-change="resetPageAndFetch"
+      />
     </div>
 
     <OrderDetailDrawer :order="detailOrder" @close="detailOrder = null" />
@@ -144,14 +159,15 @@
       module="order"
       :selected-ids="selectedOrderIds"
       :filters="orderExportFilters"
-      :total-filtered-count="filteredOrders.length"
+      :total-filtered-count="serverTotal"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import {computed, reactive, ref, watchEffect} from 'vue';
+import {computed, onMounted, reactive, ref, watch, watchEffect} from 'vue';
 import {ElMessage} from 'element-plus';
+import {api, type OrderListStats} from '@/api/client';
 import OrderDetailDrawer from '@/components/OrderDetailDrawer.vue';
 import ExportTemplateModal from '@/components/ExportTemplateModal.vue';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
@@ -171,47 +187,93 @@ const detailOrder = ref<TradeOrder | null>(null);
 const repriceInputs = reactive<Record<string, number>>({});
 const isinInputs = reactive<Record<string, string>>({});
 
+const loadingOrders = ref(false);
+const page = ref(1);
+const pageSize = ref(20);
+const serverTotal = ref(0);
+const pagedOrders = ref<TradeOrder[]>([]);
+const serverStats = reactive<OrderListStats>({
+  total: 0,
+  pendingApproval: 0,
+  pendingLastLook: 0,
+  repriced: 0,
+  lastLookGroup: 0,
+  pendingFlow: 0,
+  confirmed: 0,
+  tsConfirmed: 0,
+  settled: 0,
+  activeDone: 0,
+  readyFixing: 0,
+  rejected: 0,
+});
+let keywordDebounceTimer: ReturnType<typeof setTimeout> | null = null;
+
 const issuerOrderMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '本行全部订单', value: saas.visibleOrders.length, tone: 'neutral'},
+  {key: 'all', label: '本行全部订单', value: serverStats.total, tone: 'neutral'},
   {
     key: 'pending_last_look',
     label: '待 Last Look',
-    value: saas.visibleOrders.filter((o) => o.status === 'pending_last_look').length,
+    value: serverStats.pendingLastLook,
     tone: 'amber',
     hint: '可确认成交、重报或拒单',
   },
   {
     key: 'post_trade',
     label: '待定盘 / TS / 起息',
-    value: saas.visibleOrders.filter((o) => (o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent).length,
+    value: serverStats.readyFixing,
     tone: 'indigo',
     hint: '录入定盘价、出 Final TS 与配发 ISIN',
   },
   {
     key: 'settled',
     label: '已起息入存续',
-    value: saas.visibleOrders.filter((o) => o.status === 'settled').length,
+    value: serverStats.settled,
     tone: 'teal',
     hint: '同步转入计算代理人台账',
   },
 ]);
 
-const filteredOrders = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  return saas.visibleOrders.filter((o) => {
-    if (statusFilter.value === 'pending_last_look' && o.status !== 'pending_last_look') return false;
-    if (statusFilter.value === 'post_trade' && !((o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent)) return false;
-    if (statusFilter.value === 'settled' && o.status !== 'settled') return false;
-    if (!kw) return true;
-    return [o.code, o.productName, o.productCode, o.terms?.underlying || '', o.isin || '']
-      .join(' ')
-      .toLowerCase()
-      .includes(kw);
-  });
-});
+const filteredOrders = computed(() => pagedOrders.value);
+
+let orderRequestVersion = 0;
+watch(() => saas.workspaceRevision.order, () => void fetchOrderPage());
+
+async function fetchOrderPage() {
+  const request = ++orderRequestVersion;
+  loadingOrders.value = true;
+  try {
+    const res = await api.queryOrders({
+      page: page.value,
+      pageSize: pageSize.value,
+      keyword: keyword.value,
+      status: statusFilter.value !== 'all' ? statusFilter.value : undefined,
+    });
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = res.items;
+    serverTotal.value = res.total;
+    Object.assign(serverStats, res.stats);
+  } catch {
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = saas.visibleOrders;
+    serverTotal.value = saas.visibleOrders.length;
+  } finally {
+    if (request === orderRequestVersion) loadingOrders.value = false;
+  }
+}
+
+function resetPageAndFetch() {
+  page.value = 1;
+  void fetchOrderPage();
+}
+
+function onIssuerOrderMetricSelect(key: string) {
+  statusFilter.value = key;
+  resetPageAndFetch();
+}
 
 const orderExportFilters = computed(() => ({
   keyword: keyword.value.trim() || undefined,
+  status: statusFilter.value !== 'all' ? statusFilter.value : undefined,
 }));
 
 const allOrdersSelected = computed(
@@ -237,16 +299,26 @@ function toggleSelectAllOrders() {
 }
 
 watchEffect(() => {
-  for (const o of saas.visibleOrders) {
+  for (const o of pagedOrders.value) {
     if (repriceInputs[o.id] == null) repriceInputs[o.id] = o.clientPrice || o.nakedPrice;
     if (isinInputs[o.id] == null) isinInputs[o.id] = o.isin || `XS2900${o.code.slice(-4)}88`;
   }
+});
+
+watch(keyword, () => {
+  if (keywordDebounceTimer) clearTimeout(keywordDebounceTimer);
+  keywordDebounceTimer = setTimeout(() => resetPageAndFetch(), 300);
+});
+
+onMounted(() => {
+  void fetchOrderPage();
 });
 
 async function doLastLook(id: string, action: 'confirm' | 'reprice' | 'decline') {
   try {
     await saas.lastLookOrder(id, action, repriceInputs[id]);
     ElMessage.success(action === 'confirm' ? '已确认成交' : action === 'reprice' ? '已重报价格给买方确认' : '已拒绝订单');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '操作失败');
   }
@@ -256,6 +328,7 @@ async function issueNote(id: string) {
   try {
     await saas.assignIsinAndSettle(id, isinInputs[id] || '', '');
     ElMessage.success('已配发 ISIN 并转入计算代理人存续');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '起息失败');
   }

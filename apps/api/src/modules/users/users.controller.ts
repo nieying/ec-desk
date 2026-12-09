@@ -117,7 +117,23 @@ export class UsersController {
 
   @Get('audit-logs')
   @RequirePermissions('audit:read')
-  listAuditLogs(@Query('limit') limit?: string) {
-    return this.users.listAuditLogs(limit ? Number(limit) : 100);
+  listAuditLogs(
+    @Query('limit') limit?: string,
+    @Query('page') page?: string,
+    @Query('pageSize') pageSize?: string,
+    @Query('keyword') keyword?: string,
+    @Query('action') action?: string,
+    @Query('targetType') targetType?: string,
+    @Query('actorSide') actorSide?: string,
+  ) {
+    return this.users.listAuditLogs({
+      limit: limit ? Number(limit) : undefined,
+      page: page ? Number(page) : undefined,
+      pageSize: pageSize ? Number(pageSize) : undefined,
+      keyword,
+      action,
+      targetType,
+      actorSide,
+    });
   }
 }

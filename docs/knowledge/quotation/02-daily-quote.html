@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>每日询价</title>
+  <style>html { color-scheme: light; }
+* { box-sizing: border-box; }
+body { margin: 0; background: #f4f1ea; color: #1c1915; font: 16px/1.65 "Iowan Old Style", Palatino, "Songti SC", "Source Han Serif SC", serif; }
+.layout { display: grid; grid-template-columns: 260px 1fr; min-height: 100vh; }
+nav { position: sticky; top: 0; align-self: start; height: 100vh; overflow: auto; padding: 28px 18px 40px; background: #1c1915; color: #f6f1e8; }
+nav a { color: inherit; text-decoration: none; }
+nav .brand { display: block; margin-bottom: 22px; font-size: 13px; letter-spacing: 0.14em; text-transform: uppercase; color: #d7c4a3; }
+nav h2 { margin: 18px 0 8px; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: #a89880; font-weight: 600; }
+nav ul { list-style: none; margin: 0; padding: 0; }
+nav li a { display: block; padding: 6px 8px; border-radius: 6px; font-size: 14px; line-height: 1.4; }
+nav li a:hover, nav li a.current { background: #3a332b; }
+main { padding: 42px 7vw 80px; max-width: 1080px; }
+article h1 { margin: 0 0 18px; font-size: 36px; line-height: 1.2; }
+article h2 { margin: 34px 0 12px; padding-top: 8px; font-size: 22px; border-top: 1px solid #e4d9c8; }
+article h3 { margin: 24px 0 8px; font-size: 18px; }
+article p { margin: 0 0 12px; }
+article ul, article ol { margin: 0 0 14px; padding-left: 1.3em; }
+article li { margin: 4px 0; }
+article a { color: #0e6b5c; }
+code { font-family: "IBM Plex Mono", ui-monospace, monospace; font-size: 0.88em; background: #efe6d6; padding: 0 4px; border-radius: 4px; }
+.table-wrap { overflow: auto; margin: 0 0 18px; border: 1px solid #e4d9c8; border-radius: 10px; background: #fffdf8; }
+table { width: 100%; border-collapse: collapse; font-size: 14px; line-height: 1.45; }
+th, td { padding: 9px 12px; text-align: left; vertical-align: top; border-bottom: 1px solid #efe6d6; }
+th { background: #1c1915; color: #f6f1e8; font-weight: 600; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.mermaid { margin: 8px 0 18px; background: #fffdf8; border: 1px solid #e4d9c8; border-radius: 10px; padding: 12px; }
+@media (max-width: 860px) {
+  .layout { grid-template-columns: 1fr; }
+  nav { position: relative; height: auto; }
+  main { padding: 28px 18px 64px; }
+}</style>
+</head>
+<body>
+  <div class="layout">
+    <nav>
+      <a class="brand" href="../../index.html">EasyConnect 文档</a>
+      <h2>知识库</h2>
+      <ul>
+        <li><a href="../01-user-roles.html">用户角色</a></li>
+        <li><a href="../02-product-parameters.html">产品参数</a></li>
+        <li><a href="../03-product-definitions.html">产品定义</a></li>
+        <li><a href="01-background.html">询价</a></li>
+        <li><a class="current" href="02-daily-quote.html">每日询价</a></li>
+        <li><a href="../marketplace.html">Tap-on 拼单</a></li>
+        <li><a href="../order-lifecycle/01-order.html">订单</a></li>
+        <li><a href="../order-lifecycle/02-lifecycle.html">存续</a></li>
+      </ul>
+      <h2>设计</h2>
+      <ul>
+        <li><a href="../../design/01-architecture.html">工作台架构</a></li>
+        <li><a href="../../design/02-data-realtime.html">数据与实时</a></li>
+      </ul>
+    </nav>
+    <main><article>
+      <h1>每日询价</h1>
+      <p>每日询价指分销台维护的<strong>晨间标准报价板</strong>：同一批流动标的配上几套写死的条款，早上集中出对客价，供当天谈话和下单。它不是买方再开一笔多边询价。逐笔比价怎么走，见 <a href="01-background.html">询价</a>。谁看对客价、谁看内部价，见 <a href="../01-user-roles.html">用户角色</a>。下单后的审批与起息，见 <a href="../order-lifecycle/01-order.html">订单</a>。</p>
+
+      <h2>和普通询价差在哪</h2>
+      <div class="table-wrap"><table><thead><tr><th></th><th>普通询价（逐笔 RFQ）</th><th>每日询价（报价板）</th></tr></thead><tbody>
+        <tr><td>谁发起条款</td><td>买方按客户需求填条款，只留一个求解项</td><td>分销台事先放好标准条款与指定出票行</td></tr>
+        <tr><td>价格怎么来</td><td>多家发行商回内部价，分销台加 UF 后释放对客价</td><td>板上已有裸价；分销台调 UF 后重算对客价，发布后买方可见</td></tr>
+        <tr><td>买方当天怎么用</td><td>等释放、比价、挑一家下单</td><td>在已发布条目上直接认购，配置规模与下单方式</td></tr>
+        <tr><td>机构每日询价次数上限</td><td>计入（限制当天能开几笔新询价）</td><td>不计入；认购报价板不是「再开一笔询价」</td></tr>
+        <tr><td>有效期</td><td>报价按小时甚至分钟计，过期可重询</td><td>按报价日有效；过了当天谈话窗口就不应再当真市价</td></tr>
+      </tbody></table></div>
+
+      <h2>板上有什么</h2>
+      <p>每一条是一张「今天可以谈」的标准单：产品、标的、期限、求解项（票息或发行价等）、条款字典、指定发行商、对客价，以及是否已发布、适用日期。买方只看已发布条目；未发布的只留在分销台侧。</p>
+      <div class="table-wrap"><table><thead><tr><th>内容</th><th>业务含义</th></tr></thead><tbody>
+        <tr><td>标准条款</td><td>敲出、敲入、执行价等已写死，只留板上标明的那个求解结果</td></tr>
+        <tr><td>指定出票行</td><td>这一条已经对应一家发行商，不再现场拆发给多家比价</td></tr>
+        <tr><td>对客价 / 内部价</td><td>买方只见对客价。有内部价权限的分销台可见裸价与 UF</td></tr>
+        <tr><td>发布开关</td><td>未发布不上买方报价板；发布后买方才能下单</td></tr>
+      </tbody></table></div>
+
+      <h2>谁维护、谁下单</h2>
+      <pre class="mermaid">flowchart TD
+  desk[分销台维护标准条款与裸价] --> uf[调整 UF，重算对客价]
+  uf --> pub{是否发布?}
+  pub -->|否| hold[仅分销台可见]
+  pub -->|是| board[买方晨间报价板]
+  board --> buy[买方选一条，填规模与下单方式]
+  buy --> ord[进入订单：审批 / Last Look / 定盘 / 起息]</pre>
+      <ul>
+        <li><strong>分销台</strong>：上架 / 下架、调整 UF。调 UF 后对客价按求解项与期限重算（票息类从裸收益扣年化 UF；票面 / 发行价类在裸价上加 UF）。</li>
+        <li><strong>买方投顾或获授权客户</strong>：在已发布条目上下单，可指定终端客户，也可先不绑客户；名下数据范围与普通下单相同（投顾不能替同事客户下，自主账号只能为自己下）。</li>
+        <li><strong>之后</strong>：仍走内部审批阈值、适当性、发行商 Last Look、定盘与起息，与询价成交单同类；不是「板上一点就跳过风控」。</li>
+      </ul>
+
+      <h2>适合放进每日板的生意</h2>
+      <p>适合条款模板稳定、早上能批量谈话的产品。FCN（含递减敲出）、ELN、AQ / DQ 是主业；参数场景上每日名单还可含 BEN、DCN、Step-down SCN、WRA 等，但谈话频率通常低于 FCN。Phoenix 等多障碍条款更适合单笔定制，一般不进每日批量。产品字段见 <a href="../03-product-definitions.html">产品定义</a>。</p>
+
+      <h2>和 Tap-on、普通询价怎么配合</h2>
+      <ul>
+        <li>客户早上先看报价板谈标准结构；谈不拢或要改条款，再开一笔 <a href="01-background.html">普通询价</a>。</li>
+        <li>单笔规模凑不够发行门槛时，可把已有对客价挂成 <a href="../marketplace.html">Tap-on 拼单</a>，让多家买方按面额加总。</li>
+        <li>报价板解决的是「当天标准货架」；逐笔询价解决的是「定制条款多家比价」；Tap-on 解决的是「同一套已定价条款凑规模」。</li>
+      </ul>
+    </article></main>
+  </div>
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+  <script>mermaid.initialize({startOnLoad: true, theme: 'neutral', securityLevel: 'loose'});</script>
+</body>
+</html>

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Marketplace</title>
+  <title>Tap-on 拼单</title>
   <style>html { color-scheme: light; }
 * { box-sizing: border-box; }
 body { margin: 0; background: #f4f1ea; color: #1c1915; font: 16px/1.65 "Iowan Old Style", Palatino, "Songti SC", "Source Han Serif SC", serif; }
@@ -38,47 +38,71 @@ tr:last-child td { border-bottom: 0; }
 </head>
 <body>
   <div class="layout">
-    <nav><a class="brand" href="../index.html">EasyConnect 文档</a><h2>知识库</h2><ul><li><a href="01-user-roles.html">用户角色</a></li><li><a href="02-product-parameters.html">产品参数</a></li><li><a href="03-product-definitions.html">产品定义</a></li><li><a href="quotation/01-background.html">询价</a></li><li><a class="current" href="marketplace.html">Marketplace</a></li><li><a href="order-lifecycle/01-order.html">订单</a></li><li><a href="order-lifecycle/02-lifecycle.html">存续</a></li></ul></nav>
+    <nav>
+      <a class="brand" href="../index.html">EasyConnect 文档</a>
+      <h2>知识库</h2>
+      <ul>
+        <li><a href="01-user-roles.html">用户角色</a></li>
+        <li><a href="02-product-parameters.html">产品参数</a></li>
+        <li><a href="03-product-definitions.html">产品定义</a></li>
+        <li><a href="quotation/01-background.html">询价</a></li>
+        <li><a href="quotation/02-daily-quote.html">每日询价</a></li>
+        <li><a class="current" href="marketplace.html">Tap-on 拼单</a></li>
+        <li><a href="order-lifecycle/01-order.html">订单</a></li>
+        <li><a href="order-lifecycle/02-lifecycle.html">存续</a></li>
+      </ul>
+      <h2>设计</h2>
+      <ul>
+        <li><a href="../design/01-architecture.html">工作台架构</a></li>
+        <li><a href="../design/02-data-realtime.html">数据与实时</a></li>
+      </ul>
+    </nav>
     <main><article>
-      <h1>Marketplace</h1>
-      <p>一家发行商愿意出的最小金额，常常大于单个买方这一次想买的金额。Marketplace 把已经有对客价的同一套条款挂出来，让多家买方按面额把金额加进去，凑到最小发行额再成单。条款和求解项见 <a href="quotation/01-background.html">询价</a> 与 <a href="03-product-definitions.html">产品定义</a>。成单后每一笔怎么进订单，见 <a href="order-lifecycle/01-order.html">订单</a>。谁看对客价，见 <a href="01-user-roles.html">用户角色</a>。</p>
+      <h1>Tap-on 拼单</h1>
+      <p><strong>Tap-on</strong> 是工作台上的拼单市场（Marketplace）：发行商愿意出的最小金额，常常大于单个买方这一次想买的金额。把<strong>已经有对客价</strong>的同一套条款挂出来，让多家买方按面额把金额加进去，凑到最小发行额再成单。条款与求解见 <a href="quotation/01-background.html">询价</a>；晨间标准货架见 <a href="quotation/02-daily-quote.html">每日询价</a>；成单后进入 <a href="order-lifecycle/01-order.html">订单</a>。谁看对客价，见 <a href="01-user-roles.html">用户角色</a>。</p>
 
       <h2>跟单和拼单</h2>
-      <p>跟单是挂在市场上的那一份。拼单是某一家买方写进去的那一笔金额。一份跟单下面可以有多笔拼单，募集进度看这些拼单加总。</p>
+      <p>跟单是挂在市场上的那一份募集。拼单是某一家买方写进去的那一笔金额。一份跟单下面可以有多笔拼单，募集进度看这些拼单加总。</p>
       <div class="table-wrap"><table><thead><tr><th></th><th>是什么</th><th>上面锁着什么</th></tr></thead><tbody>
-        <tr><td>跟单</td><td>发起人从一条已有对客价的询价，或一笔已有条款的订单，挂出的募集。同一条询价在还有进行中的跟单时，不能再挂第二份</td><td>产品、标的、发行商、对客票面价、面额、最小发行额、最大募集额、截止时间</td></tr>
-        <tr><td>拼单</td><td>参与人声明要买多少。金额必须是面额的整数倍，张数等于金额除以面额。单笔不能超过还剩的最大募集额</td><td>这一笔的金额、张数，以及写下时的对客票面价</td></tr>
+        <tr><td>跟单（Listing）</td><td>发起人从一条<strong>已释放对客价</strong>的询价，或一笔<strong>已有条款</strong>的订单，挂出的 Tap-on 募集。同一条询价在还有进行中的跟单时，不能再挂第二份</td><td>产品、标的、发行商、对客票面价、面额、最小发行额、最大募集额、截止时间</td></tr>
+        <tr><td>拼单（Join）</td><td>参与人声明要买多少。金额必须是面额的整数倍，张数等于金额除以面额。单笔不能超过还剩的最大募集额</td><td>这一笔的金额、张数，以及写下时锁定的对客票面价</td></tr>
       </tbody></table></div>
-      <p>发起人把跟单挂出去。参与人是写下金额的买方机构。分销台接受或拒绝每一笔，并在门槛达到后确认成单。发行商不在这里重新报价，价格在挂出之前已经有了。终端客户写在后来各自的订单上。</p>
+      <p>发起人可以是买方或分销台。参与人是写下金额的买方机构。分销台接受或拒绝每一笔，并在门槛达到后确认成团。发行商不在这里重新报价——价格在挂出之前已经有了。终端客户写在后来各自的订单上；买方只能看见本机构拼单上的客户名，他方客户脱敏。</p>
 
-      <h2>从挂出到成单</h2>
+      <h2>从哪里挂出 Tap-on</h2>
+      <div class="table-wrap"><table><thead><tr><th>来源</th><th>前提</th><th>票面价默认从哪来</th></tr></thead><tbody>
+        <tr><td>询价</td><td>已有释放给买方的对客报价</td><td>该释放价的对客价，发起时可改</td></tr>
+        <tr><td>订单</td><td>订单上已有完整条款（含询价成交、线下补录等）</td><td>订单条款里的票面价，或发起时填写</td></tr>
+      </tbody></table></div>
+
+      <h2>从挂出到成团</h2>
       <pre class="mermaid">flowchart TD
-  src[询价已有对客价，或订单里已有条款] --> idea[挂出跟单]
+  src[询价已有对客价，或订单里已有条款] --> idea[挂出 Tap-on 跟单]
   idea --> join[买方按面额的整数倍写下拼单]
   join --> judge{待处理加已接受，是否达到最小发行额?}
   judge -->|还没有| join
   judge -->|达到| clear[先把每一笔待处理接受或拒绝]
   clear --> ready{还有待处理吗?}
   ready -->|有| clear
-  ready -->|没有| confirm[确认成单]
+  ready -->|没有| confirm[分销台确认成团]
   confirm --> live[跟单变为已成单]
-  live --> more[之后仍可再拼，新的一笔仍要接受或拒绝]</pre>
-      <p>已募集等于待处理加上已接受。拒绝的金额不进这个数。募集额达到最小发行额时，跟单进入待成单，此时还要有人确认。确认之前若拒绝掉一些金额、总数又低于最小发行额，跟单回到拼单中。</p>
-      <p>接受一笔拼单，就按该笔锁定的对客票面价生成一张订单。确认成单不改这些价格，它只表示整份跟单已经跨过发行门槛，并且没有还没处理的拼单。成单前已经接受的，不能再改审。成单之后新进来的拼单仍要逐笔接受或拒绝，接受同样各生成一张订单。</p>
+  live --> more[未满最大募集额仍可再拼，新的一笔仍要接受或拒绝]</pre>
+      <p><strong>已募集</strong>等于待处理加上已接受；拒绝的金额不进这个数。达到最小发行额后进入待成团，还须清空全部待处理才能确认。确认成团只表示整份跟单跨过发行门槛，并不再批量造单——<strong>每一笔被接受的拼单，在接受当下就各自生成一张订单</strong>，名义金额是该笔金额，对客价是该笔记下的锁定价。</p>
+      <p>成团前已经接受的拼单不能再改审。成团之后、未下架且未满最大募集额时，仍可「再拼一笔」；新拼单同样要逐笔审核，接受后单独成订单。</p>
 
       <h2>跟单走到哪一步</h2>
       <div class="table-wrap"><table><thead><tr><th>状态</th><th>什么时候</th><th>还能不能拼</th></tr></thead><tbody>
         <tr><td>拼单中</td><td>刚挂出，或待处理加已接受仍低于最小发行额</td><td>能。单笔仍受最大募集额限制</td></tr>
-        <tr><td>待成单</td><td>待处理加已接受已经达到最小发行额，还没有确认成单</td><td>能。还有待处理时，不能确认成单</td></tr>
-        <tr><td>已成单</td><td>待处理已经清空，并且有人确认成单</td><td>能再拼。新的一笔接受后单独成订单</td></tr>
-        <tr><td>已下架</td><td>人手撤下；或还没成单时到了截止、价格被召回</td><td>不能。原编号不能重新上架</td></tr>
+        <tr><td>待成团</td><td>待处理加已接受已经达到最小发行额，还没有确认成团</td><td>能。还有待处理时，不能确认成团</td></tr>
+        <tr><td>已成单</td><td>待处理已经清空，并且分销台确认成团</td><td>未满最大募集额时可再拼；新的一笔接受后单独成订单</td></tr>
+        <tr><td>已下架</td><td>人手撤下；或还没成团时到了截止、价格被召回</td><td>不能。原编号不能重新上架</td></tr>
       </tbody></table></div>
-      <p>已经成单之后，截止或价格召回不再把跟单改成已下架，这份募集停在已成单。人手下架在拼单中、待成单、已成单都可以做。下架之后，还没处理完的拼单被拒绝并关闭。同一套条款若要再募集，挂一份新的跟单，用新的编号，旧的留作记录。</p>
+      <p>已经成团之后，截止或价格召回不再把跟单改成已下架，这份募集停在已成单。人手下架在拼单中、待成团、已成单都可以做。下架之后，还没处理完的拼单被关闭。同一套条款若要再募集，挂一份新的跟单，用新的编号，旧的留作记录。</p>
 
       <h2>每一笔拼单</h2>
       <div class="table-wrap"><table><thead><tr><th>状态</th><th>含义</th><th>算不算已募集</th></tr></thead><tbody>
         <tr><td>待处理</td><td>买方已经写下金额，分销台还没接受或拒绝</td><td>算</td></tr>
-        <tr><td>已接受</td><td>分销台认下这笔金额和它锁定的对客票面价，并生成订单。成单前不能再改审</td><td>算</td></tr>
+        <tr><td>已接受</td><td>分销台认下这笔金额和锁定价，并立即生成订单。成团前不能再改审</td><td>算</td></tr>
         <tr><td>已拒绝</td><td>分销台拒绝。票面价变了要写明；选其他原因时，备注随结果一起给参与人</td><td>不算。拒绝后要重算还差多少</td></tr>
         <tr><td>已关闭</td><td>跟单下架时，这笔记不进去了</td><td>不算</td></tr>
         <tr><td>已失效</td><td>挂出之后，底层订单或条款被改过，这笔记不上原来的跟单</td><td>不算</td></tr>
@@ -86,21 +110,21 @@ tr:last-child td { border-bottom: 0; }
       </tbody></table></div>
 
       <h2>票面价和面额</h2>
-      <p>参与人按下的是对客票面价。跟单上的票面价后来可以改，已经写进来的拼单仍按原来的价；这之后新写的拼单用新价。面额是每一张票据的金额，也是每次最少能加的一笔。金额等于张数乘以面额。</p>
-      <p>面额只在成单之前能改。已经有待处理或已接受的拼单时，面额只能改小，而且每一笔已有金额都要能被新面额整除，张数按新面额重算。有对不上的，先拒绝那几笔，再改面额。还没有任何有效拼单时，面额可以改大或改小。</p>
+      <p>参与人按下的是对客票面价，并在提交时锁定。跟单上的票面价后来可以改，<strong>已经写进来的拼单仍按原来的锁定价</strong>；这之后新写的拼单用新价。因改价拒绝时，原因记为价格变更。</p>
+      <p>面额是每一张票据的金额，也是每次最少能加的一笔。金额等于张数乘以面额。面额只在成团之前能改。已经有待处理或已接受的拼单时，面额只能改小，而且每一笔已有金额都要能被新面额整除，张数按新面额重算。有对不上的，先拒绝那几笔，再改面额。还没有任何有效拼单时，面额可以改大或改小。</p>
 
       <h2>下架原因</h2>
       <div class="table-wrap"><table><thead><tr><th>原因</th><th>谁造成的</th><th>参与人看得到什么</th></tr></thead><tbody>
         <tr><td>主动撤回</td><td>人手下架</td><td>原因。备注可写，不外展</td></tr>
         <tr><td>参数填错</td><td>人手下架</td><td>原因。备注可写，不外展</td></tr>
-        <tr><td>发行商拒单</td><td>人手下架，多发生在已经成单之后</td><td>原因。备注可写，不外展</td></tr>
+        <tr><td>发行商拒单</td><td>人手下架，多发生在已经成团之后</td><td>原因。备注可写，不外展</td></tr>
         <tr><td>其他</td><td>人手下架</td><td>原因和备注一起外展</td></tr>
-        <tr><td>价格召回</td><td>报价被收回。未成单则下架；已成单则保持已成单</td><td>原因</td></tr>
-        <tr><td>已过期</td><td>到了截止时间。未成单则下架；已成单则保持已成单</td><td>原因</td></tr>
+        <tr><td>价格召回</td><td>报价被收回。未成团则下架；已成团则保持已成单</td><td>原因</td></tr>
+        <tr><td>已过期</td><td>到了截止时间。未成团则下架；已成团则保持已成单</td><td>原因</td></tr>
       </tbody></table></div>
 
       <h2>和后面的订单</h2>
-      <p>一张订单对应一笔已接受的拼单。名义金额是这笔拼单的金额，条款和跟单相同，对客价是这笔记下的票面价。多笔拼单合成多张订单，各自落到自己的终端客户。起息之后的观察见 <a href="order-lifecycle/02-lifecycle.html">存续</a>。</p>
+      <p>一张订单对应一笔已接受的拼单，来源记为 Marketplace / Tap-on。名义金额是这笔拼单的金额，条款和跟单相同，对客价是这笔记下的锁定价。多笔拼单合成多张订单，各自落到自己的终端客户，再各自走审批、托管与起息。起息之后的观察见 <a href="order-lifecycle/02-lifecycle.html">存续</a>。</p>
     </article></main>
   </div>
   <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>

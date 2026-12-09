@@ -7,8 +7,10 @@ import {
   calcOrderRevenue,
   canActAsIssuerExecution,
   evaluateOrderSuitability,
+  formatOrderModDisplayValue,
   getEditableOrderFields,
   projectOrderForSession,
+  resolveBuyerOrderNeedsApproval,
   validateSplitAllocations,
 } from './workflow';
 
@@ -129,14 +131,66 @@ describe('订单全流程状态机、分阶段可改权限与多场景校验', (
     expect(noClient.status).toBe('pending');
   });
 
+  it('机构审批开关关闭时一律不触发内部审批；开启后按限额 / 复杂结构 / 适当性判定', () => {
+    expect(
+      resolveBuyerOrderNeedsApproval({
+        orderApprovalEnabled: false,
+        approvalThresholdUsd: 1_000_000,
+        finalNotional: 5_000_000,
+        productCode: 'STEP_SCN',
+      }),
+    ).toBe(false);
+
+    expect(
+      resolveBuyerOrderNeedsApproval({
+        orderApprovalEnabled: true,
+        approvalThresholdUsd: 1_000_000,
+        finalNotional: 1_200_000,
+        productCode: 'FCN',
+      }),
+    ).toBe(true);
+
+    expect(
+      resolveBuyerOrderNeedsApproval({
+        orderApprovalEnabled: true,
+        approvalThresholdUsd: 1_000_000,
+        finalNotional: 100_000,
+        productCode: 'STEP_SCN',
+      }),
+    ).toBe(true);
+
+    expect(
+      resolveBuyerOrderNeedsApproval({
+        orderApprovalEnabled: true,
+        approvalThresholdUsd: 0,
+        finalNotional: 5_000_000,
+        productCode: 'FCN',
+        mode: 'threshold_only',
+      }),
+    ).toBe(false);
+  });
+
+  it('Modification Log 状态 / 下单方式展示为中文文案', () => {
+    expect(formatOrderModDisplayValue('status', 'pending_approval')).toBe('待内部审批');
+    expect(formatOrderModDisplayValue('status', 'pending_last_look')).toBe('委托执行 / Last Look');
+    expect(formatOrderModDisplayValue('status', 'pending_approval（超限额重审）')).toBe('待内部审批（超限额重审）');
+    expect(formatOrderModDisplayValue('orderType', 'MARKET_PRICE')).toContain('市价');
+  });
+
   it('变更 Diff、发行商隐私隔离（隐藏客户与 Best Execution 比价）以及拆单母单不重复计收', () => {
     const diffs = buildOrderFieldDiffs(
-      {notional: 1_000_000, limitPrice: 135},
-      {notional: 1_200_000, limitPrice: 132},
-      {notional: '名义本金', limitPrice: '限价'},
+      {notional: 1_000_000, limitPrice: 135, status: 'pending_approval'},
+      {notional: 1_200_000, limitPrice: 132, status: 'pending_last_look'},
+      {notional: '名义本金', limitPrice: '限价', status: '订单状态'},
     );
-    expect(diffs).toHaveLength(2);
+    expect(diffs).toHaveLength(3);
     expect(diffs[0]).toEqual({field: 'notional', label: '名义本金', oldValue: '1000000', newValue: '1200000'});
+    expect(diffs.find((d) => d.field === 'status')).toEqual({
+      field: 'status',
+      label: '订单状态',
+      oldValue: '待内部审批',
+      newValue: '委托执行 / Last Look',
+    });
 
     const issuerView = projectOrderForSession(sampleOrder, {
       side: 'issuer',

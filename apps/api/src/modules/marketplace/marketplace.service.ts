@@ -1,4 +1,5 @@
-import {BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
+import {BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
+import {randomUUID} from 'node:crypto';
 import {
   type ActiveSession,
   confirmMarketplaceListing,
@@ -11,13 +12,27 @@ import {
   round2,
   updateListingDenomination,
 } from '@ec-desk/shared';
-import {mapListing, mapRfq, nowLabel} from '../../common/mappers';
-import {requireSide} from '../../common/session';
+import {assertBuyerModule} from '../../common/buyer-modules.guard';
+import {AuditService} from '../../common/audit.service';
+import {mapListing, mapOrg, mapRfq, nowLabel} from '../../common/mappers';
+import {requireSide, type AuthenticatedSession} from '../../common/session';
 import {PrismaService} from '../../infra/prisma.service';
 
 @Injectable()
 export class MarketplaceService {
-  constructor(@Inject(PrismaService) private readonly prisma: PrismaService) {}
+  constructor(
+    @Inject(PrismaService) private readonly prisma: PrismaService,
+    @Inject(AuditService) private readonly audit: AuditService,
+  ) {}
+
+  private async assertBuyerMarketplace(
+    session: ActiveSession,
+    feature: 'create' | 'join',
+  ) {
+    if (session.side !== 'buyer') return;
+    const buyer = await this.prisma.organization.findUnique({where: {id: session.buyerOrgId}});
+    assertBuyerModule(session as AuthenticatedSession, buyer ? mapOrg(buyer) : null, 'marketplace', feature);
+  }
 
   async createListingFromRfq(
     session: ActiveSession,
@@ -25,6 +40,7 @@ export class MarketplaceService {
     config: {quoteId?: string; denomination: number; minSize: number; maxSize: number; deadline: string; clientNotePrice: number},
   ) {
     requireSide(session, 'buyer', 'desk');
+    await this.assertBuyerMarketplace(session, 'create');
     const rfqRow = await this.prisma.rfqRequest.findUnique({
       where: {id: rfqId},
       include: {issuerQuotes: true},
@@ -97,6 +113,7 @@ export class MarketplaceService {
     orderId: string,
     config: {denomination: number; minSize: number; maxSize: number; deadline: string; clientNotePrice: number},
   ) {
+    await this.assertBuyerMarketplace(session, 'create');
     requireSide(session, 'buyer', 'desk');
     const ordRow = await this.prisma.tradeOrder.findUnique({where: {id: orderId}});
     if (!ordRow) throw new NotFoundException('订单不存在');
@@ -158,6 +175,7 @@ export class MarketplaceService {
 
   async joinListing(session: ActiveSession, listingId: string, amount: number, endClientId?: string) {
     requireSide(session, 'buyer');
+    await this.assertBuyerMarketplace(session, 'join');
     const row = await this.prisma.marketplaceListing.findUnique({
       where: {id: listingId},
       include: {joins: true},
@@ -230,24 +248,35 @@ export class MarketplaceService {
     }
 
     await this.prisma.$transaction(async (tx) => {
+      const targetJoin = result.listing.joins.find((j) => j.id === joinId)!;
+      const claimed = await tx.joinOrder.updateMany({
+        where: {id: joinId, listingId, status: 'pending'},
+        data: {
+          status: targetJoin.status,
+          rejectReasonType: targetJoin.rejectReasonType ?? null,
+          rejectNote: targetJoin.rejectNote ?? null,
+        },
+      });
+      if (claimed.count !== 1) throw new ConflictException('跟单申请已处理');
       let createdOrderId: string | null = null;
       if (result.acceptedJoin) {
         const aj = result.acceptedJoin;
         const client =
-          (aj.endClientId ? await tx.endClient.findUnique({where: {id: aj.endClientId}}) : null) ??
-          (await tx.endClient.findFirst({where: {buyerOrgId: aj.buyerOrgId}})) ??
-          (await tx.endClient.findFirst());
+          (aj.endClientId ? await tx.endClient.findFirst({where: {id: aj.endClientId, buyerOrgId: aj.buyerOrgId}}) : null) ??
+          (await tx.endClient.findFirst({where: {buyerOrgId: aj.buyerOrgId}}));
         const custodian =
           (client ? await tx.organization.findUnique({where: {id: client.custodianOrgId}}) : null) ??
           (await tx.organization.findFirst({where: {roleType: 'custodian'}}));
         const issuerOrg = await tx.organization.findUnique({where: {id: row.issuerOrgId}});
         const listingTerms = (row.terms && typeof row.terms === 'object' ? row.terms : {}) as Record<string, string>;
 
-        const count = await tx.tradeOrder.count();
+        const [{seq}] = await tx.$queryRaw<{seq: number}[]>`
+          SELECT nextval(pg_get_serial_sequence('"TradeOrder"', 'seq'))::integer AS seq`;
         const ord = await tx.tradeOrder.create({
           data: {
-            id: `ord-${Date.now()}`,
-            code: `ORD-${261201 + count}`,
+            id: `ord-${randomUUID()}`,
+            code: `ORD-MKT-${seq}`,
+            seq,
             source: 'marketplace',
             listingId: row.id,
             buyerOrgId: aj.buyerOrgId,
@@ -285,17 +314,12 @@ export class MarketplaceService {
           },
         });
         createdOrderId = ord.id;
+        await this.audit.record(tx, session, 'ORDER_CREATE_MARKETPLACE', 'order', ord.id, `${ord.code} from ${row.code}`);
       }
 
-      const targetJoin = result.listing.joins.find((j) => j.id === joinId)!;
-      await tx.joinOrder.update({
+      if (createdOrderId) await tx.joinOrder.update({
         where: {id: joinId},
-        data: {
-          status: targetJoin.status,
-          rejectReasonType: targetJoin.rejectReasonType ?? null,
-          rejectNote: targetJoin.rejectNote ?? null,
-          orderId: createdOrderId,
-        },
+        data: {orderId: createdOrderId},
       });
       await tx.marketplaceListing.update({
         where: {id: listingId},

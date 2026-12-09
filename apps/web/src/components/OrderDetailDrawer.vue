@@ -325,7 +325,7 @@
 
         <div class="actions" style="flex-wrap: wrap; gap: 8px; margin-top: 10px">
           <!-- 1. 内部审批 -->
-          <template v-if="liveOrder.status === 'pending_approval' && auth.can('order:approve') && !isSelfClient">
+          <template v-if="liveOrder.status === 'pending_approval' && canApproveOrder && !isSelfClient">
             <button class="teal-btn btn-sm" type="button" data-testid="btn-drawer-approve" @click="doApprove(true)">
               审批通过并派发发行商
             </button>
@@ -355,6 +355,7 @@
                   {{ isIssuer ? '确认成交 (Filled)' : isBuyer ? '代录发行商成交回执' : '分销台代录成交' }}
                 </button>
                 <button
+                  v-if="saas.backend.demoFeatures"
                   class="solid btn-sm"
                   type="button"
                   :disabled="submitting"
@@ -412,13 +413,14 @@
               canActIssuerExec
             "
           >
-            <button class="solid btn-sm" type="button" :disabled="submitting" data-testid="btn-drawer-settle" @click="doSettle">
+            <button class="solid btn-sm" type="button" :disabled="submitting || !!settlementBlock" data-testid="btn-drawer-settle" @click="doSettle">
               {{ liveOrder.direction === 'unwind' ? '确认平仓交割并更新存续持仓' : '确认起息并转入存续引擎' }}
             </button>
+            <span v-if="settlementBlock" class="hint">{{ settlementBlock }}</span>
           </template>
 
           <!-- 5. 成交前撤单 -->
-          <template v-if="canCancel && auth.can('order:amend') && !isIssuer">
+          <template v-if="canCancel && canAmendOrder && !isIssuer">
             <el-input
               v-model="cancelReason"
               size="small"
@@ -462,7 +464,7 @@
               标记已发托管指令
             </button>
             <button
-              v-if="liveOrder.custodianStatus !== 'confirmed'"
+              v-if="liveOrder.custodianStatus === 'sent' || (saas.backend.demoFeatures && liveOrder.custodianStatus !== 'confirmed')"
               class="teal-btn btn-sm"
               type="button"
               data-testid="btn-custodian-confirm"
@@ -483,7 +485,7 @@
           </span>
         </div>
 
-        <template v-if="editableFields.length && auth.can('order:amend')">
+        <template v-if="editableFields.length && canAmendOrder">
           <div class="edit-grid">
             <div v-if="canEdit('notional')" class="field">
               <label>名义本金 ({{ amendForm.currency }})</label>
@@ -566,7 +568,7 @@
         v-if="
           !isIssuer &&
           !isSelfClient &&
-          auth.can('order:split') &&
+          canSplitOrder &&
           (liveOrder.status === 'confirmed' || liveOrder.status === 'ts_confirmed') &&
           !liveOrder.isSplitParent &&
           !liveOrder.parentOrderId &&
@@ -626,7 +628,7 @@
           <h3 style="margin: 0">期初定盘价 (Fixing) 与 Final Term Sheet 确认</h3>
           <div class="actions" style="flex-wrap: wrap; gap: 6px">
             <button
-              v-if="liveOrder.status === 'confirmed'"
+              v-if="liveOrder.status === 'confirmed' && saas.backend.demoFeatures"
               class="solid btn-sm"
               type="button"
               :disabled="submitting"
@@ -635,7 +637,7 @@
             >
               ⚡ 模拟投行 API 自动定盘并出 Final TS
             </button>
-            <button class="ghost btn-sm" type="button" :disabled="fetchingQuotes" @click="fillFixingFromMarket">
+            <button v-if="saas.backend.demoFeatures" class="ghost btn-sm" type="button" :disabled="fetchingQuotes" @click="fillFixingFromMarket">
               {{ fetchingQuotes ? '拉取行情中...' : '一键拉取 Yahoo 最新股价定盘' }}
             </button>
             <button class="ghost btn-sm" type="button" @click="recalcDatesFromTradeDate">
@@ -647,15 +649,15 @@
         <div class="edit-grid">
           <div v-for="sym in underlyingSymbols" :key="sym" class="field">
             <label class="mono">{{ sym }} 期初定盘价</label>
-            <el-input-number v-model="tsForm.fixingPrices[sym]" :precision="2" :min="0.01" :step="1" style="width: 100%" />
+            <el-input-number v-model="tsForm.fixingPrices[sym]" :min="0" :step="0.01" style="width: 100%" />
           </div>
           <div class="field">
             <label>ISIN 编码</label>
-            <el-input v-model="tsForm.isin" placeholder="如 XS2912345678（留空将自动分配）" data-testid="input-ts-isin" />
+            <el-input v-model="tsForm.isin" placeholder="录入正式 ISIN" data-testid="input-ts-isin" />
           </div>
           <div class="field">
             <label>Valoren</label>
-            <el-input v-model="tsForm.valoren" placeholder="如 13581234（留空将自动分配）" />
+            <el-input v-model="tsForm.valoren" placeholder="按 Final TS 录入（如有）" />
           </div>
           <div class="field">
             <label>交易日 (Trade Date)</label>
@@ -719,6 +721,7 @@
               <label class="file-pick-btn">
                 <input
                   ref="finalTsFileInput"
+                  data-testid="input-final-ts-file"
                   type="file"
                   accept=".pdf,.doc,.docx,.png,.jpg,.txt"
                   class="hidden-file-input"
@@ -730,13 +733,20 @@
                 {{ tsForm.finalTsFileName }}
                 <button type="button" class="clear-file-btn" @click="clearFinalTsFile">×</button>
               </span>
-              <span v-else class="hint">未选择文件（可选，后续可补传）</span>
+              <span v-else class="hint">正式确认需已归档的 Final TS</span>
             </div>
           </div>
           <div class="field">
             <label>定盘与 TS 确认说明</label>
             <el-input v-model="tsForm.reason" placeholder="如：正式出具 Final TS 并锁定收盘定盘价" />
           </div>
+        </div>
+
+        <div class="field" style="margin-top: 12px">
+          <label>官方观察日历</label>
+          <el-input v-model="tsForm.officialSchedule" type="textarea" :rows="3" data-testid="input-official-schedule"
+            placeholder="按期次每行填写：原定日,实际观察日,敲出水平（选填）" />
+          <span class="hint">日期用 YYYY-MM-DD；未顺延可只填一个日期。正式确认需录入全部观察期。</span>
         </div>
 
         <div class="actions" style="margin-top: 12px; flex-wrap: wrap; gap: 8px; align-items: center">
@@ -747,7 +757,7 @@
             v-if="liveOrder.status === 'ts_confirmed' && !liveOrder.isSplitParent && auth.can('order:settle') && canActIssuerExec"
             class="solid btn-sm"
             type="button"
-            :disabled="submitting"
+            :disabled="submitting || !!settlementBlock"
             data-testid="btn-ts-tab-settle"
             @click="doSettle"
           >
@@ -822,9 +832,9 @@
             <div v-if="mod.changes && mod.changes.length" class="diff-list">
               <div v-for="(c, i) in mod.changes" :key="i" class="diff-row">
                 <span class="diff-label">{{ c.label }}：</span>
-                <span class="diff-old">{{ c.oldValue }}</span>
+                <span class="diff-old">{{ formatOrderModDisplayValue(c.field, c.oldValue) }}</span>
                 <span class="diff-arrow">→</span>
-                <span class="diff-new">{{ c.newValue }}</span>
+                <span class="diff-new">{{ formatOrderModDisplayValue(c.field, c.newValue) }}</span>
               </div>
             </div>
           </div>
@@ -845,6 +855,7 @@ import {
   getCustodianStatusLabel,
   getEditableOrderFields,
   getOrderDocumentTypeLabel,
+  formatOrderModDisplayValue,
   getOrderExecutionLabel,
   getOrderStatusMeta,
   ORDER_CURRENCIES,
@@ -862,6 +873,7 @@ import {api} from '../api/client';
 import {useAuthStore} from '../stores/auth';
 import {useCatalog} from '../stores/catalog';
 import {useSaasStore} from '../stores/saas';
+import {useBuyerModules} from '../composables/useBuyerModules';
 import {buildFormattedOrderTerms} from '../utils/formatTerms';
 
 const props = defineProps<{
@@ -875,6 +887,11 @@ const emit = defineEmits<{
 const auth = useAuthStore();
 const saas = useSaasStore();
 const catalog = useCatalog();
+const {hasFeature} = useBuyerModules();
+/** 在途可批：仅看岗位权限，机构后来关掉 approve 子功能仍可清完待审单 */
+const canApproveOrder = computed(() => auth.can('order:approve'));
+const canAmendOrder = computed(() => auth.can('order:amend') && hasFeature('order', 'amend'));
+const canSplitOrder = computed(() => auth.can('order:split') && hasFeature('order', 'split'));
 
 const FLOW_STEPS = [
   {key: 'approval', label: '下单与审批'},
@@ -943,7 +960,7 @@ const flowGuide = computed(() => {
   const isOwnContract = o.contractMode === 'own';
   switch (o.status) {
     case 'pending_approval': {
-      const canAct = auth.can('order:approve') && !isSelfClient.value;
+      const canAct = canApproveOrder.value && !isSelfClient.value;
       return {
         owner: '买方机构管理员 / 审批岗（或分销台代确认）',
         detail:
@@ -1099,7 +1116,8 @@ const tsForm = reactive<{
   issueDate: string;
   finalValuationDate: string;
   maturityDate: string;
-  fixingPrices: Record<string, number>;
+  fixingPrices: Record<string, number | undefined>;
+  officialSchedule: string;
   finalTsFileName: string;
   finalTsBase64: string;
   finalTsMime: string;
@@ -1113,11 +1131,21 @@ const tsForm = reactive<{
   finalValuationDate: '',
   maturityDate: '',
   fixingPrices: {},
+  officialSchedule: '',
   finalTsFileName: '',
   finalTsBase64: '',
   finalTsMime: 'application/pdf',
   finalTsSize: 0,
   reason: '',
+});
+
+const settlementBlock = computed(() => {
+  const order = liveOrder.value;
+  if (!order || saas.backend.demoFeatures) return '';
+  if (order.direction !== 'unwind' && order.status !== 'ts_confirmed') return '请先确认定盘、Final TS 与官方日历。';
+  if (order.custodianStatus !== 'confirmed') return '托管交割未确认。';
+  if (order.direction !== 'unwind' && order.issueDate && order.issueDate > new Date().toISOString().slice(0, 10)) return '尚未到起息日。';
+  return '';
 });
 
 const docForm = reactive<{
@@ -1236,8 +1264,10 @@ function syncForms(o: TradeOrder | null) {
   tsForm.maturityDate = o.maturityDate || defaultDates.maturityDate;
   tsForm.fixingPrices = {};
   for (const u of parseUnderlyings(o.terms?.underlying || 'NVDA.US')) {
-    tsForm.fixingPrices[u.code] = o.fixingPrices?.[u.code] ?? u.defaultSpotPrice ?? 100;
+    tsForm.fixingPrices[u.code] = o.fixingPrices?.[u.code] ?? (saas.backend.demoFeatures ? u.defaultSpotPrice : undefined);
   }
+  tsForm.officialSchedule = (o.officialSchedule ?? []).map(({scheduledDate, adjustedDate, koPct}) =>
+    `${scheduledDate},${adjustedDate}${koPct == null ? '' : `,${koPct}`}`).join('\n');
   tsForm.finalTsFileName = '';
   tsForm.finalTsBase64 = '';
   tsForm.reason = '';
@@ -1586,6 +1616,15 @@ async function doConfirmTs() {
   if (!liveOrder.value) return;
   submitting.value = true;
   try {
+    const officialSchedule = tsForm.officialSchedule.trim().split(/\r?\n/).filter((line) => line.trim()).map((line, index) => {
+      const [scheduledDate, actual, ko, ...rest] = line.split(/[,，]/).map((part) => part.trim());
+      const adjustedDate = actual || scheduledDate;
+      const koPct = ko ? Number(ko.replace(/%$/, '')) : undefined;
+      if (rest.length || !/^\d{4}-\d{2}-\d{2}$/.test(scheduledDate) || !/^\d{4}-\d{2}-\d{2}$/.test(adjustedDate) ||
+          (koPct != null && (!Number.isFinite(koPct) || koPct < 0))) throw new Error(`官方日历第 ${index + 1} 行格式无效`);
+      const note = liveOrder.value?.officialSchedule?.find((item) => item.period === index + 1)?.note;
+      return {period: index + 1, scheduledDate, adjustedDate, koPct, note};
+    });
     await saas.confirmOrderTs(liveOrder.value.id, {
       isin: tsForm.isin || undefined,
       valoren: tsForm.valoren || undefined,
@@ -1593,7 +1632,8 @@ async function doConfirmTs() {
       issueDate: tsForm.issueDate || undefined,
       finalValuationDate: tsForm.finalValuationDate || undefined,
       maturityDate: tsForm.maturityDate || undefined,
-      fixingPrices: {...tsForm.fixingPrices},
+      fixingPrices: Object.fromEntries(Object.entries(tsForm.fixingPrices).filter((entry): entry is [string, number] => typeof entry[1] === 'number')),
+      officialSchedule: officialSchedule.length ? officialSchedule : undefined,
       finalTsDocument: tsForm.finalTsFileName
         ? {
             name: tsForm.finalTsFileName,
@@ -1635,7 +1675,7 @@ async function doUploadDoc() {
 }
 
 async function doSettle() {
-  if (!liveOrder.value) return;
+  if (!liveOrder.value || settlementBlock.value) return;
   submitting.value = true;
   try {
     await saas.assignIsinAndSettle(liveOrder.value.id, liveOrder.value.isin || '', liveOrder.value.valoren || '');

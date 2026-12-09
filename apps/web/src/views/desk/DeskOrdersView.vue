@@ -50,7 +50,7 @@
       @select="onDeskOrderMetricSelect"
     />
 
-    <TableSkeleton v-if="saas.backend.loading && !filteredOrders.length" mode="table" :rows="6" :cols="6" />
+    <TableSkeleton v-if="loadingOrders && !filteredOrders.length" mode="table" :rows="6" :cols="6" />
     <div v-else class="table-wrap">
       <table class="data-table">
         <thead>
@@ -169,23 +169,38 @@
                   代确认风控通过
                 </button>
                 <button
-                  v-else-if="(ord.status === 'confirmed' || ord.status === 'ts_confirmed') && !ord.isSplitParent && auth.can('order:settle')"
+                  v-else-if="saas.backend.demoFeatures && (ord.status === 'confirmed' || ord.status === 'ts_confirmed') && !ord.isSplitParent && auth.can('order:settle')"
                   class="teal-btn btn-sm"
                   type="button"
                   data-testid="btn-settle-order"
                   @click="settleOrder(ord.id)"
                 >
-                  {{ ord.direction === 'unwind' ? '确认平仓交割' : '配发 ISIN 并起息' }}
+                  {{ ord.direction === 'unwind' ? '演示平仓交割' : '演示起息' }}
                 </button>
               </div>
               <div v-if="ord.isin" class="mono hint" style="margin-top: 3px">{{ ord.isin }}</div>
             </td>
           </tr>
-          <tr v-if="!filteredOrders.length">
+          <tr v-if="!filteredOrders.length && !loadingOrders">
             <td colspan="7" class="empty">暂无符合条件的订单</td>
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <div class="rfq-pagination">
+      <span class="hint">共 {{ serverTotal }} 笔订单，当前第 {{ page }} 页</span>
+      <el-pagination
+        v-model:current-page="page"
+        v-model:page-size="pageSize"
+        :page-sizes="[10, 20, 50]"
+        :total="serverTotal"
+        background
+        small
+        layout="sizes, prev, pager, next"
+        @current-change="fetchOrderPage"
+        @size-change="resetPageAndFetch"
+      />
     </div>
 
     <!-- 录入外部谈妥 / 二级再卖订单抽屉 -->
@@ -407,13 +422,13 @@
       module="order"
       :selected-ids="selectedOrderIds"
       :filters="orderExportFilters"
-      :total-filtered-count="filteredOrders.length"
+      :total-filtered-count="serverTotal"
     />
   </div>
 </template>
 
 <script setup lang="ts">
-import {computed, reactive, ref, watch} from 'vue';
+import {computed, onMounted, reactive, ref, watch} from 'vue';
 import {ElMessage} from 'element-plus';
 import {
   evaluateParamState,
@@ -431,6 +446,7 @@ import {
   type SettlementType,
   type TradeOrder,
 } from '@ec-desk/shared';
+import {api, type OrderListStats} from '@/api/client';
 import OrderDetailDrawer from '@/components/OrderDetailDrawer.vue';
 import ExportTemplateModal from '@/components/ExportTemplateModal.vue';
 import MetricStrip, {type MetricStripItem} from '@/components/MetricStrip.vue';
@@ -453,6 +469,27 @@ const selectedOrderIds = ref<string[]>([]);
 const exportModalOpen = ref(false);
 const drawerOpen = ref(false);
 const detailOrder = ref<TradeOrder | null>(null);
+
+const loadingOrders = ref(false);
+const page = ref(1);
+const pageSize = ref(20);
+const serverTotal = ref(0);
+const pagedOrders = ref<TradeOrder[]>([]);
+const serverStats = reactive<OrderListStats>({
+  total: 0,
+  pendingApproval: 0,
+  pendingLastLook: 0,
+  repriced: 0,
+  lastLookGroup: 0,
+  pendingFlow: 0,
+  confirmed: 0,
+  tsConfirmed: 0,
+  settled: 0,
+  activeDone: 0,
+  readyFixing: 0,
+  rejected: 0,
+});
+let keywordDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 
 const form = reactive({
   source: 'external' as OrderSource,
@@ -602,48 +639,59 @@ watch(
   {immediate: true},
 );
 
-const filteredOrders = computed(() => {
-  const kw = keyword.value.trim().toLowerCase();
-  return saas.orders.filter((o) => {
-    if (statusFilter.value) {
-      if (statusFilter.value === 'cancelled') {
-        if (!['cancelled', 'rejected_internal', 'declined_issuer'].includes(o.status)) return false;
-      } else if (statusFilter.value === 'in_flight') {
-        if (!['pending_approval', 'pending_last_look', 'repriced'].includes(o.status)) return false;
-      } else if (statusFilter.value === 'post_trade') {
-        if (!((o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent)) return false;
-      } else if (o.status !== statusFilter.value) {
-        return false;
-      }
-    }
-    if (!kw) return true;
-    const blob = [o.code, o.productName, o.productCode, o.buyerOrgName, o.endClientName, o.issuerName, o.terms?.underlying || '', o.isin || '']
-      .join(' ')
-      .toLowerCase();
-    return blob.includes(kw);
-  });
-});
+const filteredOrders = computed(() => pagedOrders.value);
+
+let orderRequestVersion = 0;
+watch(() => saas.workspaceRevision.order, () => void fetchOrderPage());
+
+async function fetchOrderPage() {
+  const request = ++orderRequestVersion;
+  loadingOrders.value = true;
+  try {
+    const res = await api.queryOrders({
+      page: page.value,
+      pageSize: pageSize.value,
+      keyword: keyword.value,
+      status: statusFilter.value || undefined,
+    });
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = res.items;
+    serverTotal.value = res.total;
+    Object.assign(serverStats, res.stats);
+  } catch {
+    if (request !== orderRequestVersion) return;
+    pagedOrders.value = saas.orders;
+    serverTotal.value = saas.orders.length;
+  } finally {
+    if (request === orderRequestVersion) loadingOrders.value = false;
+  }
+}
+
+function resetPageAndFetch() {
+  page.value = 1;
+  void fetchOrderPage();
+}
 
 const deskOrderMetrics = computed<MetricStripItem[]>(() => [
-  {key: 'all', label: '全平台订单', value: saas.orders.length, tone: 'neutral', hint: '含询价、拼单、线下与二级再卖订单'},
+  {key: 'all', label: '全平台订单', value: serverStats.total, tone: 'neutral', hint: '含询价、拼单、线下与二级再卖订单'},
   {
     key: 'in_flight',
     label: '待审批 / Last Look',
-    value: saas.orders.filter((o) => ['pending_approval', 'pending_last_look', 'repriced'].includes(o.status)).length,
+    value: serverStats.pendingFlow,
     tone: 'amber',
     hint: '点击筛选审批与 Last Look 流转中的订单',
   },
   {
     key: 'post_trade',
     label: '待定盘 / TS / 托管',
-    value: saas.orders.filter((o) => (o.status === 'confirmed' || o.status === 'ts_confirmed') && !o.isSplitParent).length,
+    value: serverStats.readyFixing,
     tone: 'indigo',
     hint: '点击筛选待定盘、Final TS 确认与托管交割的订单',
   },
   {
     key: 'settled',
     label: '已起息入存续',
-    value: saas.orders.filter((o) => o.status === 'settled').length,
+    value: serverStats.settled,
     tone: 'teal',
     hint: '点击筛选已起息并进入存续观察引擎的订单',
   },
@@ -653,15 +701,22 @@ const deskOrderMetricKey = computed(() => statusFilter.value || 'all');
 
 function onDeskOrderMetricSelect(key: string) {
   statusFilter.value = key === 'all' ? '' : key;
+  resetPageAndFetch();
 }
 
 const orderExportFilters = computed(() => ({
   keyword: keyword.value.trim() || undefined,
-  status:
-    statusFilter.value && !['in_flight', 'post_trade', 'cancelled'].includes(statusFilter.value)
-      ? statusFilter.value
-      : undefined,
+  status: statusFilter.value || undefined,
 }));
+
+watch(statusFilter, () => resetPageAndFetch());
+watch(keyword, () => {
+  if (keywordDebounceTimer) clearTimeout(keywordDebounceTimer);
+  keywordDebounceTimer = setTimeout(() => resetPageAndFetch(), 300);
+});
+onMounted(() => {
+  void fetchOrderPage();
+});
 
 const allOrdersSelected = computed(
   () => filteredOrders.value.length > 0 && filteredOrders.value.every((o) => selectedOrderIds.value.includes(o.id)),
@@ -742,6 +797,7 @@ async function approveOrder(id: string) {
   try {
     await saas.approveOrder(id, true);
     ElMessage.success('风控已放行，订单进入发行商 Last Look');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '风控放行失败');
   }
@@ -750,7 +806,8 @@ async function approveOrder(id: string) {
 async function settleOrder(id: string) {
   try {
     await saas.assignIsinAndSettle(id, '', '');
-    ElMessage.success('已配发 ISIN、抄送托管行，并将头寸转入存续跟踪');
+    ElMessage.success('演示交割完成');
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '起息失败');
   }
@@ -802,6 +859,7 @@ async function saveExternal() {
     });
     ElMessage.success('订单及完整产品条款已录入并完成确认');
     drawerOpen.value = false;
+    await fetchOrderPage();
   } catch (err) {
     ElMessage.error(err instanceof Error ? err.message : '录单失败');
   }

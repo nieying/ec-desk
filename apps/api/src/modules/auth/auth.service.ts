@@ -293,17 +293,23 @@ export class AuthService {
     return {ok: true};
   }
 
-  async resolveAuthUserByToken(token: string): Promise<AuthUser | null> {
+  async resolveAccessSession(token: string) {
     const claims = verifyJwt(token, this.jwtSecret);
     if (!claims || claims.typ !== 'access') return null;
+    const user = await this.resolveSessionUser(claims.sid);
+    return user?.id === claims.sub ? {user, sessionId: claims.sid} : null;
+  }
 
+  async resolveSessionUser(sessionId: string): Promise<AuthUser | null> {
     // 按精确 sessionId 核验会话未吊销、未过期（新老会话按 sid 隔离，避免同秒时钟截断误杀）
-    const sessionRow = await this.prisma.refreshSession.findUnique({where: {id: claims.sid}});
+    const sessionRow = await this.prisma.refreshSession.findUnique({
+      where: {id: sessionId}, select: {userId: true, revokedAt: true, expiresAt: true},
+    });
     if (!sessionRow || sessionRow.revokedAt || sessionRow.expiresAt.getTime() <= Date.now()) {
       return null;
     }
 
-    const authUser = await this.toAuthUser(claims.sub);
+    const authUser = await this.toAuthUser(sessionRow.userId);
     if (!authUser || authUser.status !== 'active') return null;
     return authUser;
   }

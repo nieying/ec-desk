@@ -195,9 +195,10 @@
           </button>
 
           <button
-            v-if="auth.can('system:reset')"
+            v-if="auth.can('system:reset') && saas.backend.demoFeatures"
             class="ghost btn-sm"
             type="button"
+            data-testid="btn-reset-demo-db"
             @click="resetAll"
           >
             重置库
@@ -273,7 +274,7 @@
 import {computed, ref, watch} from 'vue';
 import {useRoute, useRouter} from 'vue-router';
 import {ElMessage} from 'element-plus';
-import {hasAnyPermission, type Permission, type Side} from '@ec-desk/shared';
+import {hasAnyPermission, orgCanAccessBuyerRoute, type Permission, type Side} from '@ec-desk/shared';
 import {useAuthStore} from '@/stores/auth';
 import {useSaasStore} from '@/stores/saas';
 import {useThemeStore} from '@/stores/theme';
@@ -294,20 +295,28 @@ interface NavItem {
   group: string;
   icon: ActionIconName;
   permissions: Permission[];
+  requiresInternalPrice?: boolean;
   badgeCount?: number;
   badgeTone?: string;
 }
 
 const NAV_MAP = computed<Record<Side, NavItem[]>>(() => {
-  const pendingBuyerOrders = saas.visibleOrders.filter(
-    (o) => o.status === 'pending_approval' || o.status === 'repriced',
-  ).length;
-  const pendingDeskRfqs = saas.rfqs.filter((r) => r.status === 'submitted' || r.status === 'inquiring').length;
-  const pendingDeskOrders = saas.orders.filter((o) => o.status === 'confirmed' || o.status === 'pending_approval').length;
-  const pendingIssuerRfqs = saas.visibleRfqs.filter((r) => r.issuerQuotes[0]?.status === 'pending').length;
-  const pendingIssuerOrders = saas.visibleOrders.filter(
-    (o) => o.status === 'pending_last_look' || o.status === 'confirmed',
-  ).length;
+  const badges = saas.workspaceSummary?.badges;
+  const pendingBuyerOrders =
+    badges?.pendingBuyerOrders ??
+    saas.visibleOrders.filter((o) => o.status === 'pending_approval' || o.status === 'repriced').length;
+  const pendingDeskRfqs =
+    badges?.pendingDeskRfqs ??
+    saas.rfqs.filter((r) => r.status === 'submitted' || r.status === 'inquiring').length;
+  const pendingDeskOrders =
+    badges?.pendingDeskOrders ??
+    saas.orders.filter((o) => o.status === 'confirmed' || o.status === 'pending_approval').length;
+  const pendingIssuerRfqs =
+    badges?.pendingIssuerRfqs ??
+    saas.visibleRfqs.filter((r) => r.issuerQuotes[0]?.status === 'pending').length;
+  const pendingIssuerOrders =
+    badges?.pendingIssuerOrders ??
+    saas.visibleOrders.filter((o) => o.status === 'pending_last_look' || o.status === 'confirmed').length;
 
   return {
     buyer: [
@@ -348,7 +357,7 @@ const NAV_MAP = computed<Record<Side, NavItem[]>>(() => {
         badgeTone: 'teal',
       },
       {label: '存续观察', to: '/desk/lifecycle', group: '交易与市场', icon: 'nav-lifecycle', permissions: ['lifecycle:read']},
-      {label: '收入返佣', to: '/desk/revenue', group: '财务与产品', icon: 'nav-revenue', permissions: ['finance:read']},
+      {label: '收入返佣', to: '/desk/revenue', group: '财务与产品', icon: 'nav-revenue', permissions: ['finance:read'], requiresInternalPrice: true},
       {label: '参数字典', to: '/params', group: '财务与产品', icon: 'nav-params', permissions: ['catalog:read', 'catalog:manage']},
       {label: '产品定义', to: '/products', group: '财务与产品', icon: 'nav-products', permissions: ['catalog:read', 'catalog:manage']},
       {label: '机构准入', to: '/desk/orgs', group: '治理与审计', icon: 'nav-orgs', permissions: ['org:read', 'org:manage']},
@@ -384,7 +393,13 @@ const NAV_MAP = computed<Record<Side, NavItem[]>>(() => {
 const flatNav = computed(() => {
   const user = auth.user;
   if (!user) return [];
-  return NAV_MAP.value[user.side].filter((item) => hasAnyPermission(user, item.permissions));
+  const buyerOrg = user.side === 'buyer' ? saas.currentBuyerOrg : undefined;
+  return NAV_MAP.value[user.side].filter((item) => {
+    if (!hasAnyPermission(user, item.permissions)) return false;
+    if (item.requiresInternalPrice && !user.canViewInternalPrice) return false;
+    if (user.side === 'buyer' && !orgCanAccessBuyerRoute(buyerOrg, item.to)) return false;
+    return true;
+  });
 });
 
 const groupedNav = computed(() => {

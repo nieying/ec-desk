@@ -21,9 +21,10 @@ export class JwtAuthGuard implements CanActivate {
     const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
 
     if (token) {
-      const user = await this.auth.resolveAuthUserByToken(token);
-      if (user) {
-        req.user = user;
+      const session = await this.auth.resolveAccessSession(token);
+      if (session) {
+        req.user = session.user;
+        req.authSessionId = session.sessionId;
         return true;
       }
     }

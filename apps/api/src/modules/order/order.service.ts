@@ -1,4 +1,6 @@
-import {BadRequestException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
+import {BadRequestException, ConflictException, ForbiddenException, Inject, Injectable, NotFoundException} from '@nestjs/common';
+import {Prisma} from '@prisma/client';
+import {randomUUID} from 'node:crypto';
 import {
   addDaysIso,
   addMonthsIso,
@@ -17,6 +19,7 @@ import {
   getCustodianStatusLabel,
   getEditableOrderFields,
   getOrderDocumentTypeLabel,
+  resolveBuyerOrderNeedsApproval,
   normalizeSettlementType,
   type OrderDocument,
   type OrderDocumentType,
@@ -38,10 +41,19 @@ import {
   validateSplitAllocations,
 } from '@ec-desk/shared';
 import {AuditService} from '../../common/audit.service';
-import {mapOrder, mapPosition, nowLabel} from '../../common/mappers';
+import {assertBuyerModule} from '../../common/buyer-modules.guard';
+import {mapOrder, mapOrg, mapPosition, nowLabel} from '../../common/mappers';
 import {requireSide, type AuthenticatedSession} from '../../common/session';
 import {PrismaService} from '../../infra/prisma.service';
 import {MarketService} from '../market/market.service';
+import {
+  appendMod,
+  assertIssuerExecutionAccess,
+  buildModRecord,
+  channelTag,
+  isSelfDirectedUser,
+} from './order.helpers';
+import {assertOfficialTerms, assertSettlementReady, observationTerms, useDemoSettlement} from './settlement-evidence';
 
 export interface PlaceOrderBookingOptions {
   quoteId?: string;
@@ -69,7 +81,7 @@ export class OrderService {
   ) {}
 
   private isSelfDirectedUser(session: AuthenticatedSession): boolean {
-    return Boolean(session.side === 'buyer' && session.user.linkedEndClientId);
+    return isSelfDirectedUser(session);
   }
 
   private buildModRecord(
@@ -78,24 +90,65 @@ export class OrderService {
     reason: string,
     changes: OrderFieldChange[] = [],
   ): OrderModificationRecord {
-    return {
-      id: `mod-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      at: nowLabel(),
-      actorName: session.user.displayName || session.user.email,
-      actorRole: session.user.roleName || session.user.roleCode,
-      actorSide: session.side,
-      action,
-      reason: reason.trim() || action,
-      changes,
-    };
+    return buildModRecord(session, action, reason, changes);
   }
 
   private appendMod(
     existing: unknown,
     record: OrderModificationRecord,
   ): OrderModificationRecord[] {
-    const list = Array.isArray(existing) ? (existing as OrderModificationRecord[]) : [];
-    return [record, ...list];
+    return appendMod(existing, record);
+  }
+
+  private async updateOrder(
+    db: Pick<Prisma.TransactionClient, 'tradeOrder'>,
+    previous: {id: string; revision: number},
+    data: Prisma.TradeOrderUncheckedUpdateInput,
+  ) {
+    try {
+      return await db.tradeOrder.update({
+        where: {id: previous.id, revision: previous.revision},
+        data: {...data, revision: {increment: 1}},
+      });
+    } catch (error) {
+      if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2025') {
+        throw new ConflictException('订单已被其他操作更新，请刷新后重试');
+      }
+      throw error;
+    }
+  }
+
+  private async auditedOrderUpdate(
+    session: AuthenticatedSession,
+    previous: {
+      id: string; revision: number; buyerOrgId: string; endClientId: string; createdByUserId: string | null;
+      direction: string; status: string; isSplitParent: boolean;
+    },
+    data: Prisma.TradeOrderUncheckedUpdateInput,
+    action: string,
+    detail: string,
+  ) {
+    return this.prisma.$transaction(async (tx) => {
+      const updated = await this.updateOrder(tx, previous, data);
+      await this.audit.record(tx, session, action, 'order', previous.id, detail, {previousOrder: previous});
+      return updated;
+    });
+  }
+
+  private createAuditedOrder(
+    session: AuthenticatedSession,
+    action: string,
+    prefix: string,
+    data: Omit<Prisma.TradeOrderUncheckedCreateInput, 'id' | 'code' | 'seq'>,
+    detail: string,
+  ) {
+    return this.prisma.$transaction(async tx => {
+      const [{seq}] = await tx.$queryRaw<{seq: number}[]>`
+        SELECT nextval(pg_get_serial_sequence('"TradeOrder"', 'seq'))::integer AS seq`;
+      const order = await tx.tradeOrder.create({data: {...data, id: `ord-${randomUUID()}`, code: `${prefix}-${seq}`, seq}});
+      await this.audit.record(tx, session, action, 'order', order.id, `${order.code} ${detail}`);
+      return order;
+    });
   }
 
   /** 加载订单并按边、机构、投顾/终端客户做严格行级权限校验 */
@@ -228,6 +281,8 @@ export class OrderService {
       }
     }
     const buyerOrg = await this.prisma.organization.findUnique({where: {id: rfqRow.buyerOrgId}});
+    assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'rfq', 'place_order');
+    assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'order');
 
     const rfqTerms = (rfqRow.terms || {}) as Record<string, string>;
     const effectiveTerms: Record<string, string> = {
@@ -263,11 +318,14 @@ export class OrderService {
 
     const finalNotional = booking.finalNotional;
     const suitability = evaluateOrderSuitability(clientObj, rfqRow.productCode);
-    const approvalThreshold = buyerOrg?.approvalThresholdUsd ?? 1_000_000;
-    const needsApproval =
-      (approvalThreshold > 0 && finalNotional >= approvalThreshold) ||
-      rfqRow.productCode === 'STEP_SCN' ||
-      (placedByMode === 'self_directed' && suitability.status !== 'passed');
+    const needsApproval = resolveBuyerOrderNeedsApproval({
+      orderApprovalEnabled: buyerOrg?.orderApprovalEnabled,
+      approvalThresholdUsd: buyerOrg?.approvalThresholdUsd,
+      finalNotional,
+      productCode: rfqRow.productCode,
+      placedByMode,
+      suitabilityStatus: suitability.status,
+    });
     const issuerOrg = await this.prisma.organization.findUnique({where: {id: iq.issuerOrgId}});
     const issuerExposureOver =
       issuerOrg?.creditLimitUsd != null &&
@@ -309,16 +367,25 @@ export class OrderService {
       ],
     );
 
-    const count = await this.prisma.tradeOrder.count();
     const created = await this.prisma.$transaction(async (tx) => {
-      await tx.rfqRequest.update({
-        where: {id: rfqRow.id},
+      const claimed = await tx.rfqRequest.updateMany({
+        where: {id: rfqRow.id, status: 'released'},
         data: {status: 'ordered', releasedQuoteId: iq.id},
       });
-      return tx.tradeOrder.create({
+      if (claimed.count !== 1) throw new ConflictException('该询价已被处理，请刷新');
+      const currentQuote = await tx.issuerQuote.findUnique({where: {id: iq.id}});
+      if (!currentQuote || currentQuote.status !== 'released' ||
+          currentQuote.clientPrice !== iq.clientPrice || currentQuote.nakedValue !== iq.nakedValue ||
+          currentQuote.uf !== iq.uf || currentQuote.validUntil !== iq.validUntil) {
+        throw new ConflictException('该报价已变更，请刷新后再下单');
+      }
+      const [{seq}] = await tx.$queryRaw<Array<{seq: number}>>`
+        SELECT nextval(pg_get_serial_sequence('"TradeOrder"', 'seq'))::integer AS seq`;
+      const created = await tx.tradeOrder.create({
         data: {
-          id: `ord-${Date.now()}`,
-          code: `ORD-${261201 + count}`,
+          id: `ord-${randomUUID()}`,
+          code: `ORD-RFQ-${seq}`,
+          seq,
           source: 'rfq',
           direction: 'buy',
           placedByMode,
@@ -373,15 +440,12 @@ export class OrderService {
           createdAt: nowLabel(),
         },
       });
+      await this.audit.record(
+        tx, session, 'ORDER_CREATE', 'order', created.id,
+        `${created.code} from ${rfqRow.code} (${placedByMode}, ${iq.issuerName} @ ${iq.clientPrice}, client=${resolvedClientName}, ${orderType}, ${orderCurrency}, notional=${finalNotional})`,
+      );
+      return created;
     });
-
-    await this.audit.log(
-      session,
-      'ORDER_CREATE',
-      'order',
-      created.id,
-      `${created.code} from ${rfqRow.code} (${placedByMode}, ${iq.issuerName} @ ${iq.clientPrice}, client=${resolvedClientName}, ${orderType}, ${orderCurrency}, notional=${finalNotional})`,
-    );
     return projectOrderForSession(mapOrder(created), session);
   }
 
@@ -397,6 +461,8 @@ export class OrderService {
     if (!dq || !dq.published) throw new BadRequestException('每日报价不可用');
     const buyer = await this.prisma.organization.findUnique({where: {id: session.buyerOrgId}});
     if (!buyer) throw new BadRequestException('买方机构无效');
+    assertBuyerModule(session, mapOrg(buyer), 'daily', 'place_order');
+    assertBuyerModule(session, mapOrg(buyer), 'order');
 
     const linkedEcId = (session.user.linkedEndClientId || '').trim();
     const placedByMode: OrderPlacedByMode = linkedEcId ? 'self_directed' : 'agency';
@@ -459,11 +525,14 @@ export class OrderService {
 
     const finalNotional = booking.finalNotional;
     const suitability = evaluateOrderSuitability(clientObj, dq.productCode);
-    const approvalThreshold = buyer.approvalThresholdUsd ?? 1_000_000;
-    const needsApproval =
-      (approvalThreshold > 0 && finalNotional >= approvalThreshold) ||
-      dq.productCode === 'STEP_SCN' ||
-      (placedByMode === 'self_directed' && suitability.status !== 'passed');
+    const needsApproval = resolveBuyerOrderNeedsApproval({
+      orderApprovalEnabled: buyer.orderApprovalEnabled,
+      approvalThresholdUsd: buyer.approvalThresholdUsd,
+      finalNotional,
+      productCode: dq.productCode,
+      placedByMode,
+      suitabilityStatus: suitability.status,
+    });
     const issuerOrg = await this.prisma.organization.findUnique({where: {id: dq.issuerOrgId}});
     const issuerExposureOver =
       issuerOrg?.creditLimitUsd != null &&
@@ -476,11 +545,7 @@ export class OrderService {
       [{field: 'notional', label: '名义本金', oldValue: '—', newValue: `${finalNotional.toLocaleString()} ${orderCurrency}`}],
     );
 
-    const count = await this.prisma.tradeOrder.count();
-    const created = await this.prisma.tradeOrder.create({
-      data: {
-        id: `ord-${Date.now()}`,
-        code: `ORD-${261201 + count}`,
+    const created = await this.createAuditedOrder(session, 'ORDER_CREATE_DAILY', 'ORD-DQ', {
         source: 'rfq',
         direction: 'buy',
         placedByMode,
@@ -545,9 +610,7 @@ export class OrderService {
         riskBlockedReason: issuerExposureOver ? '超出发行商未到期敞口上限' : null,
         status: needsApproval ? 'pending_approval' : 'pending_last_look',
         createdAt: nowLabel(),
-      },
-    });
-    await this.audit.log(session, 'ORDER_CREATE_DAILY', 'order', created.id, `${created.code} from ${dq.id} (${placedByMode}, ${orderType}, ${orderCurrency})`);
+    }, `from ${dq.id} (${placedByMode}, ${orderType}, ${orderCurrency})`);
     return projectOrderForSession(mapOrder(created), session);
   }
 
@@ -676,11 +739,7 @@ export class OrderService {
       [{field: 'notional', label: '名义本金', oldValue: '—', newValue: `${booking.finalNotional.toLocaleString()} ${orderCurrency}`}],
     );
 
-    const count = await this.prisma.tradeOrder.count();
-    const created = await this.prisma.tradeOrder.create({
-      data: {
-        id: `ord-${Date.now()}`,
-        code: `ORD-${261201 + count}`,
+    const created = await this.createAuditedOrder(session, 'ORDER_OFFLINE_CREATE', 'ORD-OFF', {
         source: input.source,
         direction: 'buy',
         placedByMode: 'agency',
@@ -738,9 +797,7 @@ export class OrderService {
         approvalRequired: false,
         status: 'confirmed',
         createdAt: nowLabel(),
-      },
-    });
-    await this.audit.log(session, 'ORDER_OFFLINE_CREATE', 'order', created.id, `${created.code} (${input.source}, ${orderType}, solve=${solveKey})`);
+    }, `(${input.source}, ${orderType}, solve=${solveKey})`);
     return mapOrder(created);
   }
 
@@ -781,8 +838,18 @@ export class OrderService {
 
     const placedByMode: OrderPlacedByMode = this.isSelfDirectedUser(session) ? 'self_directed' : 'agency';
     const buyerOrg = await this.prisma.organization.findUnique({where: {id: pos.buyerOrgId}});
-    const approvalThreshold = buyerOrg?.approvalThresholdUsd ?? 1_000_000;
-    const needsApproval = session.side === 'buyer' && approvalThreshold > 0 && unwindNotional >= approvalThreshold;
+    if (session.side === 'buyer') {
+      assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'lifecycle', 'unwind');
+      assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'order');
+    }
+    const needsApproval =
+      session.side === 'buyer' &&
+      resolveBuyerOrderNeedsApproval({
+        orderApprovalEnabled: buyerOrg?.orderApprovalEnabled,
+        approvalThresholdUsd: buyerOrg?.approvalThresholdUsd,
+        finalNotional: unwindNotional,
+        mode: 'threshold_only',
+      });
     const initMod = this.buildModRecord(
       session,
       'unwind',
@@ -793,11 +860,7 @@ export class OrderService {
       ],
     );
 
-    const count = await this.prisma.tradeOrder.count();
-    const created = await this.prisma.tradeOrder.create({
-      data: {
-        id: `ord-${Date.now()}`,
-        code: `UNW-${261201 + count}`,
+    const created = await this.createAuditedOrder(session, 'ORDER_UNWIND_CREATE', 'UNW-ORD', {
         source: 'unwind',
         direction: 'unwind',
         placedByMode,
@@ -835,9 +898,7 @@ export class OrderService {
         approvalRequired: needsApproval,
         status: needsApproval ? 'pending_approval' : 'pending_last_look',
         createdAt: nowLabel(),
-      },
-    });
-    await this.audit.log(session, 'ORDER_UNWIND_CREATE', 'order', created.id, `${created.code} unwind ${pos.code} (${unwindNotional} @ ${unwindPrice}%)`);
+    }, `unwind ${pos.code} (${unwindNotional} @ ${unwindPrice}%)`);
     return projectOrderForSession(mapOrder(created), session);
   }
 
@@ -870,6 +931,10 @@ export class OrderService {
     if (!reason) throw new BadRequestException('修改订单必须填写变更原因');
 
     const row = await this.loadOrderWithAccess(session, orderId, ['buyer', 'desk', 'issuer']);
+    if (session.side === 'buyer') {
+      const buyerOrg = await this.prisma.organization.findUnique({where: {id: row.buyerOrgId}});
+      assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'order', 'amend');
+    }
     const current = mapOrder(row);
     const isSelfClient = this.isSelfDirectedUser(session);
     const editableFields = new Set(
@@ -1038,11 +1103,17 @@ export class OrderService {
       updateData.maxNotional = booking.maxNotional ?? null;
       updateData.denomination = nextDenomination ?? null;
 
-      // 若改大金额跨过审批阈值，自动退回待审批状态
+      // 若机构开通审批且改大金额跨过审批阈值，自动退回待审批状态
       if (current.status === 'pending_last_look' && nextNotional > current.notional) {
         const buyerOrg = await this.prisma.organization.findUnique({where: {id: current.buyerOrgId}});
-        const threshold = buyerOrg?.approvalThresholdUsd ?? 1_000_000;
-        if (threshold > 0 && nextNotional >= threshold) {
+        if (
+          resolveBuyerOrderNeedsApproval({
+            orderApprovalEnabled: buyerOrg?.orderApprovalEnabled,
+            approvalThresholdUsd: buyerOrg?.approvalThresholdUsd,
+            finalNotional: nextNotional,
+            mode: 'threshold_only',
+          })
+        ) {
           updateData.status = 'pending_approval';
           updateData.approvalRequired = true;
         }
@@ -1115,17 +1186,16 @@ export class OrderService {
     }
 
     const modRecord = this.buildModRecord(session, 'amend', reason, diffs);
+    if (diffs.some((diff) => ['isin', 'valoren', 'fixingPrices', 'tradeDate', 'issueDate', 'finalValuationDate', 'maturityDate'].includes(diff.field))) {
+      updateData.settlementEvidenceConfirmed = false;
+    }
+    if (diffs.some((diff) => ['custodianOrgId', 'endClientId'].includes(diff.field))) {
+      Object.assign(updateData, {custodianStatus: 'not_sent', custodianSentAt: null, custodianConfirmedAt: null});
+    }
     updateData.modifications = this.appendMod(row.modifications, modRecord) as unknown as object;
 
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: updateData,
-    });
-    await this.audit.log(
-      session,
-      'ORDER_AMEND',
-      'order',
-      orderId,
+    const updated = await this.auditedOrderUpdate(
+      session, row, updateData, 'ORDER_AMEND',
       `${row.code} 修改 ${diffs.map((d) => `${d.label}:${d.oldValue}->${d.newValue}`).join('; ')} | 原因: ${reason}`,
     );
     return projectOrderForSession(mapOrder(updated), session);
@@ -1144,21 +1214,23 @@ export class OrderService {
     const mod = this.buildModRecord(session, 'cancel', reason, [
       {field: 'status', label: '订单状态', oldValue: current.status, newValue: 'cancelled'},
     ]);
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         status: next.status,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_CANCEL', 'order', orderId, `${row.code} 已撤单，原因: ${reason}`);
+    }, 'ORDER_CANCEL', `${row.code} 已撤单，原因: ${reason}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
   async approveOrder(session: AuthenticatedSession, orderId: string, approved: boolean, reason?: string) {
+    if (typeof approved !== 'boolean') throw new BadRequestException('审批结果必须为布尔值');
     const row = await this.loadOrderWithAccess(session, orderId, ['buyer', 'desk']);
     if (this.isSelfDirectedUser(session)) {
       throw new ForbiddenException('终端客户自主账号无权审批订单');
+    }
+    if (session.side === 'buyer') {
+      const buyerOrg = await this.prisma.organization.findUnique({where: {id: row.buyerOrgId}});
+      // 在途可批：只要求订单模块仍开通；approve 子功能关闭后仍须能清完 pending_approval
+      assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'order');
     }
     let next: TradeOrder;
     try {
@@ -1172,35 +1244,20 @@ export class OrderService {
       reason?.trim() || (approved ? '买方/风控内部审批通过，派发发行商执行' : '内部审批否决，关闭订单'),
       [{field: 'status', label: '订单状态', oldValue: row.status, newValue: next.status}],
     );
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         status: next.status,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_APPROVE', 'order', orderId, `${row.code} approved=${approved}`);
+    }, 'ORDER_APPROVE', `${row.code} approved=${approved}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
   /** 统一校验发行商侧执行/代录权限（自有合约允许买方机构管理员代录，平台合约严格仅限 Desk/Issuer） */
   private assertIssuerExecutionAccess(session: AuthenticatedSession, order: Pick<TradeOrder, 'contractMode'>) {
-    const access = canActAsIssuerExecution(order, session.side, {
-      isSelfDirectedEndClient: this.isSelfDirectedUser(session),
-    });
-    if (!access.allowed) {
-      throw new ForbiddenException(access.reason || '当前角色无权代录发行商回执');
-    }
-    return access.channel!;
+    return assertIssuerExecutionAccess(session, order);
   }
 
   private channelTag(channel: 'issuer_portal' | 'desk_proxy' | 'buyer_own_proxy' | 'issuer_api'): string {
-    return {
-      issuer_portal: '发行商门户',
-      desk_proxy: '分销台代录回执',
-      buyer_own_proxy: '自有合约 · 买方代录回执',
-      issuer_api: '投行直连 API 自动回执',
-    }[channel];
+    return channelTag(channel);
   }
 
   async issuerLastLook(
@@ -1243,9 +1300,7 @@ export class OrderService {
           })
         : null;
     const mod = this.buildModRecord(session, 'last_look', reason?.trim() ? `${prefix}${reason.trim()}` : actionText, diffs);
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         status: next.status,
         clientPrice: next.clientPrice,
         previousClientPrice: next.previousClientPrice ?? null,
@@ -1256,13 +1311,7 @@ export class OrderService {
           : row.finalValuationDate,
         maturityDate: confirmedDates ? (row.maturityDate || confirmedDates.maturityDate) : row.maturityDate,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(
-      session,
-      'ORDER_LAST_LOOK',
-      'order',
-      orderId,
+    }, 'ORDER_LAST_LOOK',
       `${row.code} action=${action} channel=${channel}${externalRef ? ` ref=${externalRef}` : ''}`,
     );
     return projectOrderForSession(mapOrder(updated), session);
@@ -1278,6 +1327,7 @@ export class OrderService {
     orderId: string,
     step?: 'fill' | 'confirm_ts',
   ) {
+    if (!useDemoSettlement()) throw new ForbiddenException('模拟投行 API 回执仅在非生产演示环境可用');
     const row = await this.loadOrderWithAccess(session, orderId, ['issuer', 'desk', 'buyer']);
     const current = mapOrder(row);
     this.assertIssuerExecutionAccess(session, current);
@@ -1311,18 +1361,14 @@ export class OrderService {
         tradeDate: row.tradeDate || current.terms.tradeDate || undefined,
         issueDate: row.issueDate || current.terms.issueDate || undefined,
       });
-      const updated = await this.prisma.tradeOrder.update({
-        where: {id: orderId},
-        data: {
+      const updated = await this.auditedOrderUpdate(session, row, {
           status: next.status,
           tradeDate: row.tradeDate || fillDates.tradeDate,
           issueDate: row.issueDate || fillDates.issueDate,
           finalValuationDate: row.finalValuationDate || fillDates.finalValuationDate,
           maturityDate: row.maturityDate || fillDates.maturityDate,
           modifications: this.appendMod(row.modifications, mod) as unknown as object,
-        },
-      });
-      await this.audit.log(session, 'ORDER_ISSUER_API_FILL', 'order', orderId, `${row.code} apiRef=${apiRef}`);
+      }, 'ORDER_ISSUER_API_FILL', `${row.code} apiRef=${apiRef}`);
       return projectOrderForSession(mapOrder(updated), session);
     }
 
@@ -1383,9 +1429,7 @@ export class OrderService {
           issueDate: row.issueDate || undefined,
         })
       : null;
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         status: next.status,
         tradeDate: acceptDates ? (row.tradeDate || acceptDates.tradeDate) : row.tradeDate,
         issueDate: acceptDates ? (row.issueDate || acceptDates.issueDate) : row.issueDate,
@@ -1394,9 +1438,7 @@ export class OrderService {
           : row.finalValuationDate,
         maturityDate: acceptDates ? (row.maturityDate || acceptDates.maturityDate) : row.maturityDate,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_REPRICE_REPLY', 'order', orderId, `${row.code} accept=${accept}`);
+    }, 'ORDER_REPRICE_REPLY', `${row.code} accept=${accept}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
@@ -1432,17 +1474,20 @@ export class OrderService {
       throw new BadRequestException('仅已成交未起息的订单可执行定盘与 Final TS 确认');
     }
 
+    const demo = useDemoSettlement();
+    if (!demo && input.autoFetchMarketFixing) throw new BadRequestException('正式定盘必须手工核验录入，不可使用即时行情');
     const parsedUnderlyings = parseUnderlyings(current.terms.underlying || 'NVDA.US');
-    let resolvedFixing: Record<string, number> = {...(current.fixingPrices || {})};
+    const reuseEvidence = demo || row.settlementEvidenceConfirmed;
+    const resolvedFixing: Record<string, number> = reuseEvidence ? {...(current.fixingPrices || {})} : {};
     if (input.fixingPrices && Object.keys(input.fixingPrices).length > 0) {
       for (const [sym, px] of Object.entries(input.fixingPrices)) {
-        const val = Number(px);
+        const val = demo ? Number(px) : px;
         if (!Number.isFinite(val) || val <= 0) {
           throw new BadRequestException(`标的 ${sym} 的期初定盘价必须为正数`);
         }
-        resolvedFixing[sym] = round2(val);
+        resolvedFixing[sym] = demo ? round2(val) : val;
       }
-    } else if (input.autoFetchMarketFixing || Object.keys(resolvedFixing).length === 0) {
+    } else if (demo && (input.autoFetchMarketFixing || Object.keys(resolvedFixing).length === 0)) {
       const quoteMap = await this.market.getQuotes(parsedUnderlyings.map((u) => u.code));
       for (const u of parsedUnderlyings) {
         const q = quoteMap[u.code];
@@ -1465,12 +1510,12 @@ export class OrderService {
 
     const isin =
       input.isin?.trim() ||
-      current.isin ||
-      `XS29${String(Math.floor(100000 + Math.random() * 899999))}`;
+      (reuseEvidence ? current.isin : undefined) ||
+      (demo ? `XS29${String(Math.floor(100000 + Math.random() * 899999))}` : '');
     const valoren =
       input.valoren?.trim() ||
-      current.valoren ||
-      String(Math.floor(13000000 + Math.random() * 999999));
+      (reuseEvidence ? current.valoren : undefined) ||
+      (demo ? String(Math.floor(13000000 + Math.random() * 999999)) : '');
 
     let nextDocs: OrderDocument[] = [...(current.documents || [])];
     if (input.finalTsDocument?.name?.trim()) {
@@ -1499,6 +1544,13 @@ export class OrderService {
     }
 
     const nextOfficialSchedule = input.officialSchedule ?? current.officialSchedule;
+    if (!demo) {
+      if (!reuseEvidence && !input.officialSchedule) throw new BadRequestException('请重新录入并核验官方观察日历');
+      assertOfficialTerms({
+        ...current, isin, valoren, fixingPrices: resolvedFixing, documents: nextDocs,
+        tradeDate, issueDate, finalValuationDate, maturityDate, officialSchedule: nextOfficialSchedule,
+      });
+    }
 
     const diffs = buildOrderFieldDiffs(
       {
@@ -1537,10 +1589,9 @@ export class OrderService {
       diffs,
     );
 
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         status: 'ts_confirmed',
+        settlementEvidenceConfirmed: !demo,
         isin,
         valoren,
         fixingPrices: resolvedFixing as unknown as object,
@@ -1548,12 +1599,10 @@ export class OrderService {
         issueDate,
         finalValuationDate,
         maturityDate,
-        officialSchedule: (nextOfficialSchedule ?? null) as unknown as object,
+        officialSchedule: nextOfficialSchedule ? (nextOfficialSchedule as unknown as Prisma.InputJsonValue) : Prisma.DbNull,
         documents: nextDocs as unknown as object,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_CONFIRM_TS', 'order', orderId, `${row.code} ISIN=${isin} fixing=${JSON.stringify(resolvedFixing)}`);
+    }, 'ORDER_CONFIRM_TS', `${row.code} ISIN=${isin} fixing=${JSON.stringify(resolvedFixing)}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
@@ -1611,14 +1660,10 @@ export class OrderService {
       input.note?.trim() || `上传 ${getOrderDocumentTypeLabel(input.type)}：${name}`,
       [{field: input.type, label: getOrderDocumentTypeLabel(input.type), oldValue: '—', newValue: name}],
     );
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         documents: [doc, ...prevDocs] as unknown as object,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_DOC_UPLOAD', 'order', orderId, `${row.code} ${input.type} ${name}`);
+    }, 'ORDER_DOC_UPLOAD', `${row.code} ${input.type} ${name}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
@@ -1640,6 +1685,12 @@ export class OrderService {
       throw new BadRequestException('该母单已拆分为子单，请分别在各子单上跟进托管交割');
     }
     const prevStatus = (row.custodianStatus || 'not_sent') as CustodianStatus;
+    if (!['sent', 'confirmed'].includes(targetStatus)) throw new BadRequestException('无效的托管交割目标状态');
+    if (targetStatus === prevStatus) return projectOrderForSession(mapOrder(row), session);
+    if (prevStatus === 'confirmed' || (!useDemoSettlement() &&
+        ((targetStatus === 'confirmed' && (prevStatus !== 'sent' || !row.custodianSentAt)) || !note?.trim()))) {
+      throw new BadRequestException('托管交割须按「已发送 → 已确认」推进并记录凭证');
+    }
     const now = nowLabel();
     const mod = this.buildModRecord(
       session,
@@ -1654,16 +1705,12 @@ export class OrderService {
         },
       ],
     );
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         custodianStatus: targetStatus,
         custodianSentAt: targetStatus === 'sent' ? now : (row.custodianSentAt || (targetStatus === 'confirmed' ? now : null)),
         custodianConfirmedAt: targetStatus === 'confirmed' ? now : null,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
-    await this.audit.log(session, 'ORDER_CUSTODIAN_STATUS', 'order', orderId, `${row.code} custodian=${targetStatus}`);
+    }, 'ORDER_CUSTODIAN_STATUS', `${row.code} custodian=${targetStatus} ref=${note?.trim() || '—'}`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
@@ -1677,6 +1724,10 @@ export class OrderService {
     const row = await this.loadOrderWithAccess(session, orderId, ['buyer', 'desk']);
     if (this.isSelfDirectedUser(session)) {
       throw new ForbiddenException('终端客户自主账号不支持母单拆单分账');
+    }
+    if (session.side === 'buyer') {
+      const buyerOrg = await this.prisma.organization.findUnique({where: {id: row.buyerOrgId}});
+      assertBuyerModule(session, buyerOrg ? mapOrg(buyerOrg) : null, 'order', 'split');
     }
     const parent = mapOrder(row);
     const check = validateSplitAllocations(parent, allocations);
@@ -1720,12 +1771,9 @@ export class OrderService {
     );
 
     const children = await this.prisma.$transaction(async (tx) => {
-      await tx.tradeOrder.update({
-        where: {id: parent.id},
-        data: {
+      await this.updateOrder(tx, row, {
           isSplitParent: true,
           modifications: this.appendMod(row.modifications, parentMod) as unknown as object,
-        },
       });
       const createdChildren = [];
       for (let i = 0; i < resolvedItems.length; i++) {
@@ -1743,7 +1791,7 @@ export class OrderService {
         );
         const child = await tx.tradeOrder.create({
           data: {
-            id: `ord-${Date.now()}-${i + 1}`,
+            id: `ord-${randomUUID()}`,
             code: `${parent.code}-${suffix}`,
             source: 'split',
             direction: 'buy',
@@ -1790,15 +1838,16 @@ export class OrderService {
             terms: row.terms as object,
             isin: row.isin,
             valoren: row.valoren,
-            fixingPrices: (row.fixingPrices ?? null) as unknown as object,
+            fixingPrices: row.fixingPrices as Prisma.InputJsonValue ?? Prisma.DbNull,
             tradeDate: row.tradeDate,
             issueDate: row.issueDate,
             finalValuationDate: row.finalValuationDate,
             maturityDate: row.maturityDate,
-            officialSchedule: (row.officialSchedule ?? null) as unknown as object,
+            officialSchedule: row.officialSchedule as Prisma.InputJsonValue ?? Prisma.DbNull,
+            settlementEvidenceConfirmed: row.settlementEvidenceConfirmed,
             documents: (row.documents ?? []) as unknown as object,
             modifications: [childMod] as unknown as object,
-            bestExecutionSnapshot: (row.bestExecutionSnapshot ?? null) as unknown as object,
+            bestExecutionSnapshot: row.bestExecutionSnapshot as Prisma.InputJsonValue ?? Prisma.DbNull,
             isSplitParent: false,
             approvalRequired: false,
             status: row.status,
@@ -1807,43 +1856,71 @@ export class OrderService {
         });
         createdChildren.push(child);
       }
+      await this.audit.record(tx, session, 'ORDER_SPLIT', 'order', parent.id, `${parent.code} -> ${createdChildren.map((c) => c.code).join(', ')}`);
       return createdChildren;
     });
 
-    await this.audit.log(session, 'ORDER_SPLIT', 'order', parent.id, `${parent.code} -> ${children.map((c) => c.code).join(', ')}`);
     return children.map((c) => projectOrderForSession(mapOrder(c), session));
   }
 
   async assignIssuanceIds(session: AuthenticatedSession, orderId: string, isin: string, valoren: string) {
     const row = await this.loadOrderWithAccess(session, orderId, ['issuer', 'desk', 'buyer']);
     const channel = this.assertIssuerExecutionAccess(session, mapOrder(row));
+    if (row.status === 'settled') throw new BadRequestException('已交割订单的证券代码不能修改');
     const mod = this.buildModRecord(session, 'amend', `[${this.channelTag(channel)}] 配发/更新 ISIN 与 Valoren 证券代码`, [
       {field: 'isin', label: 'ISIN', oldValue: row.isin || '—', newValue: isin.trim() || '—'},
       {field: 'valoren', label: 'Valoren', oldValue: row.valoren || '—', newValue: valoren.trim() || '—'},
     ]);
-    const updated = await this.prisma.tradeOrder.update({
-      where: {id: orderId},
-      data: {
+    const updated = await this.auditedOrderUpdate(session, row, {
         isin: isin.trim() || null,
         valoren: valoren.trim() || null,
+        settlementEvidenceConfirmed: false,
         modifications: this.appendMod(row.modifications, mod) as unknown as object,
-      },
-    });
+    }, 'ORDER_ISSUANCE', `${row.code} 更新证券代码`);
     return projectOrderForSession(mapOrder(updated), session);
   }
 
   async settleOrderToLifecycle(session: AuthenticatedSession, orderId: string, isinInput?: string, valorenInput?: string) {
+    try {
+      return await this.executeSettlement(session, orderId, isinInput, valorenInput);
+    } catch (error) {
+      if (!(error instanceof ConflictException)) throw error;
+      const row = await this.loadOrderWithAccess(session, orderId, ['desk', 'issuer', 'buyer']);
+      this.assertIssuerExecutionAccess(session, mapOrder(row));
+      if (row.status !== 'settled') throw error;
+      return this.readSettledPosition(session, row);
+    }
+  }
+
+  private async readSettledPosition(session: AuthenticatedSession, order: {id: string; unwindPositionId: string | null}) {
+    const pos = await this.prisma.lifecyclePosition.findUnique({
+      where: order.unwindPositionId ? {id: order.unwindPositionId} : {orderId: order.id}, include: {events: true},
+    });
+    if (!pos) throw new ConflictException('订单已交割但未找到对应持仓，请核对台账');
+    return projectPositionForSession(mapPosition(pos), session);
+  }
+
+  private async executeSettlement(session: AuthenticatedSession, orderId: string, isinInput?: string, valorenInput?: string) {
     const row = await this.loadOrderWithAccess(session, orderId, ['desk', 'issuer', 'buyer']);
     const order = mapOrder(row);
     this.assertIssuerExecutionAccess(session, order);
+    const demo = useDemoSettlement();
+    if (!demo && ((isinInput?.trim() && isinInput.trim() !== order.isin) ||
+        (valorenInput?.trim() && valorenInput.trim() !== order.valoren))) {
+      throw new BadRequestException('不能在交割时覆盖已经确认的证券代码');
+    }
+    if (order.status === 'settled') return this.readSettledPosition(session, row);
     if (order.status !== 'confirmed' && order.status !== 'ts_confirmed') {
       throw new BadRequestException('仅已成交或已确认 Final TS 的订单可执行起息交割');
     }
     if (order.isSplitParent) {
       throw new BadRequestException('该母单已拆分为多笔子单，请分别对各子单执行起息');
     }
+    const today = new Date().toISOString().slice(0, 10);
+    if (!demo) assertSettlementReady(order, row.settlementEvidenceConfirmed, today);
 
     // 特殊分支：存续期提前平仓卖单（Unwind Order）结算 → 联动结清或减仓目标持仓
+    if (order.direction === 'unwind' && !order.unwindPositionId) throw new BadRequestException('平仓订单缺少关联持仓');
     if (order.direction === 'unwind' && order.unwindPositionId) {
       const targetPos = await this.prisma.lifecyclePosition.findUnique({
         where: {id: order.unwindPositionId},
@@ -1851,30 +1928,32 @@ export class OrderService {
       });
       if (!targetPos) throw new NotFoundException('平仓关联的存续持仓不存在');
       const remainingNotional = round2(targetPos.notional - order.notional);
+      if (targetPos.status !== 'active' || remainingNotional < 0) throw new ConflictException('持仓已结束或可平仓本金不足');
       const isFullUnwind = remainingNotional <= 0.01;
       const cashProceeds = round2(order.notional * (order.clientPrice / 100));
-      const today = new Date().toISOString().slice(0, 10);
       const settleMod = this.buildModRecord(session, 'settle', `平仓交割完成：回购价 ${order.clientPrice}%，结清资金 ${cashProceeds.toLocaleString()} ${order.currency}`, [
         {field: 'status', label: '订单状态', oldValue: order.status, newValue: 'settled'},
       ]);
       const updatedPos = await this.prisma.$transaction(async (tx) => {
-        await tx.tradeOrder.update({
-          where: {id: orderId},
-          data: {
+        await this.updateOrder(tx, row, {
             status: 'settled',
-            custodianStatus: 'confirmed',
-            custodianConfirmedAt: nowLabel(),
+            ...(demo ? {custodianStatus: 'confirmed', custodianConfirmedAt: row.custodianConfirmedAt || nowLabel()} : {}),
             modifications: this.appendMod(row.modifications, settleMod) as unknown as object,
-          },
         });
-        return tx.lifecyclePosition.update({
-          where: {id: targetPos.id},
+        const claimed = await tx.lifecyclePosition.updateMany({
+          where: {id: targetPos.id, revision: targetPos.revision},
           data: {
+            revision: {increment: 1},
             notional: isFullUnwind ? targetPos.notional : remainingNotional,
             status: isFullUnwind ? 'early_redeemed' : 'active',
-            events: {
-              create: {
-                id: `ev-unw-${Date.now()}`,
+            nextObservationDate: isFullUnwind ? '已结束' : targetPos.nextObservationDate,
+          },
+        });
+        if (claimed.count !== 1) throw new ConflictException('关联持仓已变更，请刷新后重试');
+        await tx.lifecycleEvent.create({
+          data: {
+                positionId: targetPos.id,
+                id: `ev-unw-${randomUUID()}`,
                 date: today,
                 type: 'ko',
                 observedPrice: order.clientPrice,
@@ -1883,18 +1962,21 @@ export class OrderService {
                   : `部分提前平仓（${order.code}）：减仓 ${order.notional.toLocaleString()} ${order.currency} @ ${order.clientPrice}%，剩余本金 ${remainingNotional.toLocaleString()}`,
                 cashAmount: cashProceeds,
                 verifiedByCalcAgent: true,
-              },
-            },
           },
-          include: {events: true},
         });
+        const updatedPos = await tx.lifecyclePosition.findUniqueOrThrow({where: {id: targetPos.id}, include: {events: true}});
+        await this.audit.record(tx, session, 'ORDER_UNWIND_SETTLE', 'order', orderId, `${order.code} -> pos=${targetPos.code} full=${isFullUnwind}`);
+        return updatedPos;
       });
-      await this.audit.log(session, 'ORDER_UNWIND_SETTLE', 'order', orderId, `${order.code} -> pos=${targetPos.code} full=${isFullUnwind}`);
       return projectPositionForSession(mapPosition(updatedPos), session);
     }
 
-    const isin = isinInput?.trim() || order.isin || `XS29${String(Math.floor(100000 + Math.random() * 899999))}`;
-    const valoren = valorenInput?.trim() || order.valoren || String(Math.floor(13000000 + Math.random() * 999999));
+    const isin = demo
+      ? isinInput?.trim() || order.isin || `XS29${String(Math.floor(100000 + Math.random() * 899999))}`
+      : order.isin!;
+    const valoren = demo
+      ? valorenInput?.trim() || order.valoren || String(Math.floor(13000000 + Math.random() * 999999))
+      : order.valoren ?? null;
     const strikePct = Number(String(order.terms.strike || '80').replace('%', '')) || 80;
     const koPct = Number(String(order.terms.ko || '100').replace('%', '')) || 100;
     const kiPct = Number(String(order.terms.ki || '70').replace('%', '')) || 70;
@@ -1905,7 +1987,6 @@ export class OrderService {
           (order.solveKey.includes('coupon') ? order.clientPrice : '12'),
       ).replace('%', ''),
     );
-    const count = await this.prisma.lifecyclePosition.count();
     const underlyingStr = order.terms.underlying || 'NVDA.US';
     const parsedUnderlyings = parseUnderlyings(underlyingStr);
 
@@ -1913,11 +1994,11 @@ export class OrderService {
     const initialPrices: Record<string, number> = {};
     if (order.fixingPrices && Object.keys(order.fixingPrices).length > 0) {
       for (const [k, v] of Object.entries(order.fixingPrices)) {
-        initialPrices[k] = round2(Number(v));
+        initialPrices[k] = demo ? round2(Number(v)) : v;
       }
     }
     const missingSymbols = parsedUnderlyings.filter((u) => !initialPrices[u.code]).map((u) => u.code);
-    if (missingSymbols.length > 0) {
+    if (demo && missingSymbols.length > 0) {
       const quoteMap = await this.market.getQuotes(missingSymbols);
       for (const u of parsedUnderlyings) {
         if (!initialPrices[u.code]) {
@@ -1930,20 +2011,10 @@ export class OrderService {
     const primaryInitialPrice = initialPrices[parsedUnderlyings[0]?.code] ?? 100;
     const issueDate = order.issueDate || order.terms.issueDate || new Date().toISOString().slice(0, 10);
     const markets = extractPositionMarkets(underlyingStr);
-    const isAqDq = order.productCode === 'AQ' || order.productCode === 'DQ';
-    const freqMonths = Math.max(
-      1,
-      Number(String(order.terms.observationFrequency || order.terms.couponPaymentFrequency || '1').replace(/\D/g, '')) || 1,
-    );
+    const {daily: isAqDq, frequency: freqMonths, periods: totalPeriods} = observationTerms(order);
     const firstRawDate = isAqDq ? addDaysIso(issueDate, 1) : addMonthsIso(issueDate, freqMonths);
     const firstObs = adjustToNextTradingDay(firstRawDate, markets);
     const officialFirstDate = order.officialSchedule?.[0]?.adjustedDate || firstObs.adjustedDate;
-    const totalPeriods = isAqDq
-      ? Number(String(order.terms.totalDays || '60').replace(/\D/g, '')) || 60
-      : Math.max(
-          1,
-          Math.round((Number(String(order.terms.tenor || '6').replace(/\D/g, '')) || 6) / freqMonths),
-        );
     const posTerms: Record<string, string> = {
       ...order.terms,
       issueDate,
@@ -1965,23 +2036,22 @@ export class OrderService {
     );
 
     const pos = await this.prisma.$transaction(async (tx) => {
-      await tx.tradeOrder.update({
-        where: {id: orderId},
-        data: {
+      await this.updateOrder(tx, row, {
           status: 'settled',
           isin,
           valoren,
           fixingPrices: initialPrices as unknown as object,
           issueDate,
-          custodianStatus: 'confirmed',
-          custodianConfirmedAt: row.custodianConfirmedAt || nowLabel(),
+          ...(demo ? {custodianStatus: 'confirmed', custodianConfirmedAt: row.custodianConfirmedAt || nowLabel()} : {}),
           modifications: this.appendMod(row.modifications, settleMod) as unknown as object,
-        },
       });
-      return tx.lifecyclePosition.create({
+      const [{seq}] = await tx.$queryRaw<Array<{seq: number}>>`
+        SELECT nextval(pg_get_serial_sequence('"LifecyclePosition"', 'seq'))::integer AS seq`;
+      const pos = await tx.lifecyclePosition.create({
         data: {
-          id: `pos-${Date.now()}`,
-          code: `POS-2026-${401 + count}`,
+          id: `pos-${randomUUID()}`,
+          code: `POS-LC-${seq}`,
+          seq,
           orderId: order.id,
           isin,
           valoren,
@@ -2021,21 +2091,22 @@ export class OrderService {
           terms: posTerms as object,
           events: {
             create: {
-              id: `ev-fix-${Date.now()}`,
+              id: `ev-fix-${randomUUID()}`,
               date: issueDate,
               type: 'initial_fixing',
               observedPrice: 100,
               summary: `起息期初定盘锁定：${fixingDesc}；首个观察日 ${officialFirstDate}${firstObs.shiftedReason && !order.officialSchedule?.length ? `（${firstObs.shiftedReason}）` : ''}`,
               cashAmount: 0,
-              verifiedByCalcAgent: true,
+              verifiedByCalcAgent: !demo,
             },
           },
         },
         include: {events: true},
       });
+      await this.audit.record(tx, session, 'ORDER_SETTLE', 'order', orderId, `ISIN=${isin} -> ${pos.code}`);
+      return pos;
     });
 
-    await this.audit.log(session, 'ORDER_SETTLE', 'order', orderId, `ISIN=${isin} -> ${pos.code}`);
     return projectPositionForSession(mapPosition(pos), session);
   }
 }

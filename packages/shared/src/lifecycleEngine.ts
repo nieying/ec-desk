@@ -386,6 +386,19 @@ export function generateObservationSchedule(
   // 把已有事件按期次/日期做索引
   const periodEvents = pos.events.filter((e) => e.type !== 'initial_fixing');
   const stepdown = pos.koStepdownPct ?? 0;
+  const official = new Map<number, {scheduledDate?: string; adjustedDate: string; koPct?: number; note?: string}>();
+  try {
+    const overrides = JSON.parse(pos.terms?.officialSchedule || '[]');
+    if (Array.isArray(overrides)) {
+      for (const item of overrides) {
+        if (item && Number.isInteger(Number(item.period)) && /^\d{4}-\d{2}-\d{2}$/.test(item.adjustedDate)) {
+          official.set(Number(item.period), item);
+        }
+      }
+    }
+  } catch {
+    // Older positions may not have a usable calendar override.
+  }
 
   const schedule: ObservationScheduleItem[] = [];
   let aqCursor = anchorStart;
@@ -400,13 +413,21 @@ export function generateObservationSchedule(
     } else {
       rawDate = addMonthsIso(anchorStart, p * freqMonths);
     }
-    const adj = adjustToNextTradingDay(rawDate, markets);
+    const generated = adjustToNextTradingDay(rawDate, markets);
+    const override = official.get(p);
+    const scheduledDate = override?.scheduledDate || generated.scheduledDate;
+    const adjustedDate = override?.adjustedDate || generated.adjustedDate;
+    const shiftedDays = override
+      ? Math.round((Date.parse(adjustedDate) - Date.parse(scheduledDate)) / 86_400_000)
+      : generated.shiftedDays;
     if (isDailyAqDq) {
-      aqCursor = adj.adjustedDate;
+      aqCursor = adjustedDate;
     }
 
     const effectiveKoPct =
-      pos.koPct != null
+      override?.koPct != null && Number.isFinite(Number(override.koPct))
+        ? Number(override.koPct)
+        : pos.koPct != null
         ? isDailyAqDq
           ? pos.koPct
           : round2(pos.koPct - Math.max(0, p - 1) * stepdown)
@@ -415,22 +436,22 @@ export function generateObservationSchedule(
     const isFinal = p === total;
     const isSettlementDay = isDailyAqDq ? p % settleEveryDays === 0 || isFinal : true;
 
-    const matchedEv = periodEvents[p - 1];
+    const matchedEv = periodEvents.find((event) => event.date === adjustedDate) ?? periodEvents[p - 1];
     let status: ObservationScheduleItem['status'] = 'upcoming';
     if (p <= pos.currentPeriod) {
       status = 'completed';
     } else if (pos.status !== 'active') {
       status = 'terminated';
-    } else if (adj.adjustedDate <= asOfDate) {
+    } else if (adjustedDate <= asOfDate) {
       status = 'due';
     }
 
     schedule.push({
       period: p,
-      scheduledDate: adj.scheduledDate,
-      adjustedDate: adj.adjustedDate,
-      shiftedDays: adj.shiftedDays,
-      shiftedReason: adj.shiftedReason,
+      scheduledDate,
+      adjustedDate,
+      shiftedDays,
+      shiftedReason: override ? override.note || (shiftedDays ? '官方观察日历' : undefined) : generated.shiftedReason,
       effectiveKoPct,
       inGuaranteed,
       isSettlementDay,
@@ -458,6 +479,8 @@ export interface ObservationContext {
   periodHighPct?: number;
   /** 是否计算代理人已官方确认（行情自动巡检默认为待官方复核，计算代理人提交为 true） */
   verifiedByCalcAgent?: boolean;
+  /** 业务已锁定的官方日历；不能再按本地节假日顺延或自行重算敲出线。 */
+  officialSlot?: Pick<ObservationScheduleItem, 'adjustedDate' | 'effectiveKoPct'>;
 }
 
 export function evaluateLifecycleObservation(
@@ -470,8 +493,8 @@ export function evaluateLifecycleObservation(
 
   const markets = extractPositionMarkets(pos.underlying);
   const adj = adjustToNextTradingDay(ctx.date, markets);
-  const obsDate = adj.adjustedDate;
-  const shiftNote = adj.shiftedDays > 0 ? `（${adj.shiftedReason}）` : '';
+  const obsDate = ctx.officialSlot?.adjustedDate ?? adj.adjustedDate;
+  const shiftNote = !ctx.officialSlot && adj.shiftedDays > 0 ? `（${adj.shiftedReason}）` : '';
   const worstTag = ctx.worstUnderlyingSymbol
     ? ` [最差标的 ${ctx.worstUnderlyingSymbol}${ctx.worstUnderlyingSpot != null ? ` @ ${ctx.worstUnderlyingSpot}` : ''}]`
     : '';
@@ -481,8 +504,8 @@ export function evaluateLifecycleObservation(
   const nextPeriod = pos.currentPeriod + 1;
   const isFinal = nextPeriod >= pos.totalPeriods;
   const stepdown = pos.koStepdownPct ?? 0;
-  const effectiveKoPct =
-    pos.koPct != null ? round2(pos.koPct - Math.max(0, nextPeriod - 1) * stepdown) : undefined;
+  const effectiveKoPct = ctx.officialSlot?.effectiveKoPct ??
+    (pos.koPct != null ? round2(pos.koPct - Math.max(0, nextPeriod - 1) * stepdown) : undefined);
   const inGuaranteed = nextPeriod <= (pos.guaranteedPeriods || 0);
   const events = [...pos.events];
 
@@ -504,6 +527,10 @@ export function evaluateLifecycleObservation(
 
   const calcNextObsDate = (ended: boolean): string => {
     if (ended) return '已结束';
+    if (ctx.officialSlot) {
+      const next = generateObservationSchedule(pos, obsDate).find((item) => item.period === nextPeriod + 1);
+      if (next) return next.adjustedDate;
+    }
     const isDaily = pos.productCode === 'AQ' || pos.productCode === 'DQ';
     if (isDaily) return nextTradingDayAfter(obsDate, markets);
     const freqM = Math.max(
@@ -517,7 +544,7 @@ export function evaluateLifecycleObservation(
   if (pos.productCode === 'AQ' || pos.productCode === 'DQ') {
     const isAq = pos.productCode === 'AQ';
     const koHit =
-      pos.koPct != null && (isAq ? observedPricePct >= pos.koPct : observedPricePct <= pos.koPct);
+      effectiveKoPct != null && (isAq ? observedPricePct >= effectiveKoPct : observedPricePct <= effectiveKoPct);
     const strikePrice = round2(pos.initialPrice * (pos.strikePct / 100));
     const settleEveryDays = String(pos.terms?.settlementFrequency || 'Biweekly')
       .toLowerCase()
@@ -530,7 +557,7 @@ export function evaluateLifecycleObservation(
       events.push(
         makeEvent(
           'ko',
-          `${pos.productCode} 触及敲出线 ${pos.koPct}%（观察 ${observedPricePct}%），当日停止累股，已累 ${pos.accumulatedShares.toLocaleString()} 股按执行价结算（交割金额 ${settleCash.toLocaleString()} ${pos.currency}）`,
+          `${pos.productCode} 触及敲出线 ${effectiveKoPct}%（观察 ${observedPricePct}%），当日停止累股，已累 ${pos.accumulatedShares.toLocaleString()} 股按执行价结算（交割金额 ${settleCash.toLocaleString()} ${pos.currency}）`,
           settleCash,
           pos.accumulatedShares,
         ),

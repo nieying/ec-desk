@@ -5,12 +5,17 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import {Prisma} from '@prisma/client';
 import {
   type BatchOrgContractInput,
+  type BuyerBusinessModules,
   type BuyerOrgType,
   type ClearingSystem,
+  detectDisablingBuyerApprovalCapability,
   type EndClient,
+  formatBuyerApprovalDisableBlockMessage,
   type IssuerQuoteChannel,
+  normalizeBuyerBusinessModules,
   type OrgContract,
   type OrgContractInput,
   type Organization,
@@ -35,8 +40,12 @@ export interface CreateOrgInput {
   buyerType?: BuyerOrgType;
   /** 买方：每日询价次数上限（0 表示不限） */
   dailyRfqLimit?: number;
-  /** 买方：单笔内部审批阈值（USD，默认 1,000,000；0 表示不按金额触发） */
+  /** 买方：是否开通交易订单内部审批（默认 true；关闭后下单直通 Last Look） */
+  orderApprovalEnabled?: boolean;
+  /** 买方：单笔内部审批限额（USD，默认 1,000,000；0 表示不按金额触发）。仅开启审批时生效 */
   approvalThresholdUsd?: number;
+  /** 买方：业务模块与子功能开通（缺省全开） */
+  buyerBusinessModules?: BuyerBusinessModules;
   /** 发行商：单一出票银行未到期敞口上限（USD） */
   creditLimitUsd?: number;
   /** 发行商：主体信用评级 */
@@ -70,7 +79,9 @@ export interface UpdateOrgInput {
   shortCode?: string;
   buyerType?: BuyerOrgType;
   dailyRfqLimit?: number;
+  orderApprovalEnabled?: boolean;
   approvalThresholdUsd?: number;
+  buyerBusinessModules?: BuyerBusinessModules;
   creditLimitUsd?: number;
   creditRating?: string;
   quoteChannel?: IssuerQuoteChannel;
@@ -210,10 +221,15 @@ export class OrgService {
             input.roleType === 'buyer'
               ? Math.max(0, Math.floor(Number(input.dailyRfqLimit ?? 50)))
               : null,
+          orderApprovalEnabled: input.roleType === 'buyer' ? input.orderApprovalEnabled !== false : true,
           approvalThresholdUsd:
             input.roleType === 'buyer'
               ? Math.max(0, Number(input.approvalThresholdUsd ?? 1_000_000))
               : null,
+          buyerBusinessModules:
+            input.roleType === 'buyer'
+              ? (normalizeBuyerBusinessModules(input.buyerBusinessModules) as unknown as Prisma.InputJsonValue)
+              : Prisma.DbNull,
           creditLimitUsd:
             input.roleType === 'issuer'
               ? Math.max(0, Number(input.creditLimitUsd ?? 50_000_000))
@@ -312,6 +328,10 @@ export class OrgService {
         ? input.shortCode.trim() || null
         : existing.shortCode;
 
+    if (existing.roleType === 'buyer') {
+      await this.assertCanDisableBuyerApproval(orgId, existing, input);
+    }
+
     const updated = await this.prisma.organization.update({
       where: {id: orgId},
       data: {
@@ -324,12 +344,24 @@ export class OrgService {
               ? Math.max(0, Math.floor(Number(input.dailyRfqLimit)))
               : existing.dailyRfqLimit
             : null,
+        orderApprovalEnabled:
+          existing.roleType === 'buyer'
+            ? input.orderApprovalEnabled !== undefined
+              ? Boolean(input.orderApprovalEnabled)
+              : (existing.orderApprovalEnabled ?? true)
+            : true,
         approvalThresholdUsd:
           existing.roleType === 'buyer'
             ? input.approvalThresholdUsd !== undefined
               ? Math.max(0, Number(input.approvalThresholdUsd))
               : existing.approvalThresholdUsd
             : null,
+        buyerBusinessModules:
+          existing.roleType === 'buyer'
+            ? input.buyerBusinessModules !== undefined
+              ? (normalizeBuyerBusinessModules(input.buyerBusinessModules) as unknown as Prisma.InputJsonValue)
+              : undefined
+            : Prisma.DbNull,
         creditLimitUsd:
           existing.roleType === 'issuer'
             ? input.creditLimitUsd !== undefined
@@ -395,6 +427,33 @@ export class OrgService {
     });
     await this.audit.log(session, 'ORG_UPDATE', 'org', orgId, `更新机构 ${updated.name} (status=${updated.status})`);
     return mapOrg(updated);
+  }
+
+  /**
+   * 有待内部审批订单时，禁止关闭审批开关 / 交易订单模块 / 内部审批子功能，
+   * 避免在途单无法扭转（须先批完或否决）。
+   */
+  private async assertCanDisableBuyerApproval(
+    orgId: string,
+    existing: {orderApprovalEnabled: boolean | null; buyerBusinessModules: unknown},
+    input: UpdateOrgInput,
+  ) {
+    const detection = detectDisablingBuyerApprovalCapability({
+      existingOrderApprovalEnabled: existing.orderApprovalEnabled,
+      nextOrderApprovalEnabled: input.orderApprovalEnabled,
+      existingModules: existing.buyerBusinessModules,
+      nextModules: input.buyerBusinessModules,
+    });
+    if (!detection.disabling) return;
+
+    const pendingCount = await this.prisma.tradeOrder.count({
+      where: {buyerOrgId: orgId, status: 'pending_approval'},
+    });
+    if (pendingCount <= 0) return;
+
+    throw new BadRequestException(
+      formatBuyerApprovalDisableBlockMessage(pendingCount, detection.reasons),
+    );
   }
 
   async toggleOrgProduct(session: AuthenticatedSession, orgId: string, productCode: string) {

@@ -1,76 +1,153 @@
 import {createRouter, createWebHistory} from 'vue-router';
 import {ElMessage} from 'element-plus';
-import {defaultHomeRouteForUser, hasAnyPermission, type Permission, type Side} from '@ec-desk/shared';
+import {
+  defaultHomeRouteForUser,
+  hasAnyPermission,
+  orgCanAccessBuyerRoute,
+  type Permission,
+  type Side,
+} from '@ec-desk/shared';
 import {useAuthStore} from '@/stores/auth';
-import LoginView from './views/auth/LoginView.vue';
-import SecurityView from './views/auth/SecurityView.vue';
-import UsersRolesView from './views/admin/UsersRolesView.vue';
-import ParamList from './views/desk/catalog/ParamList.vue';
-import ProductList from './views/desk/catalog/ProductList.vue';
-import ProductEditor from './views/desk/catalog/ProductEditor.vue';
-import BuyerRfqView from './views/buyer/BuyerRfqView.vue';
-import BuyerMarketplaceView from './views/buyer/BuyerMarketplaceView.vue';
-import BuyerOrdersView from './views/buyer/BuyerOrdersView.vue';
-import BuyerPositionsView from './views/buyer/BuyerPositionsView.vue';
-import BuyerClientsView from './views/buyer/BuyerClientsView.vue';
-import BuyerContractsView from './views/buyer/BuyerContractsView.vue';
-import DeskRfqView from './views/desk/DeskRfqView.vue';
-import DeskMarketplaceView from './views/desk/DeskMarketplaceView.vue';
-import DeskOrdersView from './views/desk/DeskOrdersView.vue';
-import DeskLifecycleView from './views/desk/DeskLifecycleView.vue';
-import DeskRevenueView from './views/desk/DeskRevenueView.vue';
-import DeskOrgsView from './views/desk/DeskOrgsView.vue';
-import DeskIssuersView from './views/desk/DeskIssuersView.vue';
-import DeskCustodiansView from './views/desk/DeskCustodiansView.vue';
-import IssuerRfqView from './views/issuer/IssuerRfqView.vue';
-import IssuerOrdersView from './views/issuer/IssuerOrdersView.vue';
-import IssuerLifecycleView from './views/issuer/IssuerLifecycleView.vue';
+import {useSaasStore} from '@/stores/saas';
 
 declare module 'vue-router' {
   interface RouteMeta {
     public?: boolean;
     side?: Side;
     permissions?: Permission[];
+    requiresInternalPrice?: boolean;
   }
 }
 
+/** 按业务边懒加载：买方用户不会下载 Desk/Issuer 视图 chunk */
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
-    {path: '/login', component: LoginView, meta: {public: true}},
+    {
+      path: '/login',
+      component: () => import('./views/auth/LoginView.vue'),
+      meta: {public: true},
+    },
     {path: '/', redirect: '/login'},
 
     // 账号安全（所有登录用户可访问）
-    {path: '/security', component: SecurityView},
+    {
+      path: '/security',
+      component: () => import('./views/auth/SecurityView.vue'),
+    },
 
     // 用户、岗位与审计管理（三边管理员 + 分销台合规审计）
-    {path: '/admin/users', component: UsersRolesView, meta: {permissions: ['user:read', 'user:manage', 'audit:read']}},
+    {
+      path: '/admin/users',
+      component: () => import('./views/admin/UsersRolesView.vue'),
+      meta: {permissions: ['user:read', 'user:manage', 'audit:read']},
+    },
 
     // 买方工作台
-    {path: '/buyer/rfq', component: BuyerRfqView, meta: {side: 'buyer', permissions: ['rfq:read', 'daily:read']}},
-    {path: '/buyer/marketplace', component: BuyerMarketplaceView, meta: {side: 'buyer', permissions: ['marketplace:read']}},
-    {path: '/buyer/orders', component: BuyerOrdersView, meta: {side: 'buyer', permissions: ['order:read']}},
-    {path: '/buyer/positions', component: BuyerPositionsView, meta: {side: 'buyer', permissions: ['lifecycle:read']}},
-    {path: '/buyer/clients', component: BuyerClientsView, meta: {side: 'buyer', permissions: ['client:read']}},
-    {path: '/buyer/contracts', component: BuyerContractsView, meta: {side: 'buyer', permissions: ['contract:read', 'contract:manage']}},
+    {
+      path: '/buyer/rfq',
+      component: () => import('./views/buyer/BuyerRfqView.vue'),
+      meta: {side: 'buyer', permissions: ['rfq:read', 'daily:read']},
+    },
+    {
+      path: '/buyer/marketplace',
+      component: () => import('./views/buyer/BuyerMarketplaceView.vue'),
+      meta: {side: 'buyer', permissions: ['marketplace:read']},
+    },
+    {
+      path: '/buyer/orders',
+      component: () => import('./views/buyer/BuyerOrdersView.vue'),
+      meta: {side: 'buyer', permissions: ['order:read']},
+    },
+    {
+      path: '/buyer/positions',
+      component: () => import('./views/buyer/BuyerPositionsView.vue'),
+      meta: {side: 'buyer', permissions: ['lifecycle:read']},
+    },
+    {
+      path: '/buyer/clients',
+      component: () => import('./views/buyer/BuyerClientsView.vue'),
+      meta: {side: 'buyer', permissions: ['client:read']},
+    },
+    {
+      path: '/buyer/contracts',
+      component: () => import('./views/buyer/BuyerContractsView.vue'),
+      meta: {side: 'buyer', permissions: ['contract:read', 'contract:manage']},
+    },
 
     // 分销台工作台（含产品与参数引擎）
-    {path: '/desk/rfq', component: DeskRfqView, meta: {side: 'desk', permissions: ['rfq:read', 'daily:read']}},
-    {path: '/desk/marketplace', component: DeskMarketplaceView, meta: {side: 'desk', permissions: ['marketplace:read']}},
-    {path: '/desk/orders', component: DeskOrdersView, meta: {side: 'desk', permissions: ['order:read']}},
-    {path: '/desk/lifecycle', component: DeskLifecycleView, meta: {side: 'desk', permissions: ['lifecycle:read']}},
-    {path: '/desk/revenue', component: DeskRevenueView, meta: {side: 'desk', permissions: ['finance:read']}},
-    {path: '/desk/orgs', component: DeskOrgsView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
-    {path: '/desk/issuers', component: DeskIssuersView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
-    {path: '/desk/custodians', component: DeskCustodiansView, meta: {side: 'desk', permissions: ['org:read', 'org:manage']}},
-    {path: '/params', component: ParamList, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},
-    {path: '/products', component: ProductList, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},
-    {path: '/products/:id', component: ProductEditor, meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']}},
+    {
+      path: '/desk/rfq',
+      component: () => import('./views/desk/DeskRfqView.vue'),
+      meta: {side: 'desk', permissions: ['rfq:read', 'daily:read']},
+    },
+    {
+      path: '/desk/marketplace',
+      component: () => import('./views/desk/DeskMarketplaceView.vue'),
+      meta: {side: 'desk', permissions: ['marketplace:read']},
+    },
+    {
+      path: '/desk/orders',
+      component: () => import('./views/desk/DeskOrdersView.vue'),
+      meta: {side: 'desk', permissions: ['order:read']},
+    },
+    {
+      path: '/desk/lifecycle',
+      component: () => import('./views/desk/DeskLifecycleView.vue'),
+      meta: {side: 'desk', permissions: ['lifecycle:read']},
+    },
+    {
+      path: '/desk/revenue',
+      component: () => import('./views/desk/DeskRevenueView.vue'),
+      meta: {side: 'desk', permissions: ['finance:read'], requiresInternalPrice: true},
+    },
+    {
+      path: '/desk/orgs',
+      component: () => import('./views/desk/DeskOrgsView.vue'),
+      meta: {side: 'desk', permissions: ['org:read', 'org:manage']},
+    },
+    {
+      path: '/desk/issuers',
+      component: () => import('./views/desk/DeskIssuersView.vue'),
+      meta: {side: 'desk', permissions: ['org:read', 'org:manage']},
+    },
+    {
+      path: '/desk/custodians',
+      component: () => import('./views/desk/DeskCustodiansView.vue'),
+      meta: {side: 'desk', permissions: ['org:read', 'org:manage']},
+    },
+    {
+      path: '/params',
+      component: () => import('./views/desk/catalog/ParamList.vue'),
+      meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']},
+    },
+    {
+      path: '/products',
+      component: () => import('./views/desk/catalog/ProductList.vue'),
+      meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']},
+    },
+    {
+      path: '/products/:id',
+      component: () => import('./views/desk/catalog/ProductEditor.vue'),
+      meta: {side: 'desk', permissions: ['catalog:read', 'catalog:manage']},
+    },
 
     // 发行商工作台
-    {path: '/issuer/rfq', component: IssuerRfqView, meta: {side: 'issuer', permissions: ['rfq:read']}},
-    {path: '/issuer/orders', component: IssuerOrdersView, meta: {side: 'issuer', permissions: ['order:read']}},
-    {path: '/issuer/lifecycle', component: IssuerLifecycleView, meta: {side: 'issuer', permissions: ['lifecycle:read']}},
+    {
+      path: '/issuer/rfq',
+      component: () => import('./views/issuer/IssuerRfqView.vue'),
+      meta: {side: 'issuer', permissions: ['rfq:read']},
+    },
+    {
+      path: '/issuer/orders',
+      component: () => import('./views/issuer/IssuerOrdersView.vue'),
+      meta: {side: 'issuer', permissions: ['order:read']},
+    },
+    {
+      path: '/issuer/lifecycle',
+      component: () => import('./views/issuer/IssuerLifecycleView.vue'),
+      meta: {side: 'issuer', permissions: ['lifecycle:read']},
+    },
   ],
 });
 
@@ -105,6 +182,21 @@ router.beforeEach(async (to) => {
   if (to.meta.permissions?.length && !hasAnyPermission(auth.user, to.meta.permissions)) {
     ElMessage.error(`当前岗位（${auth.user.roleName}）无权访问该页面`);
     return defaultHomeRouteForUser(auth.user);
+  }
+  if (to.meta.requiresInternalPrice && !auth.user.canViewInternalPrice) {
+    ElMessage.error('查看收入返佣需要内部价格权限');
+    return defaultHomeRouteForUser(auth.user);
+  }
+
+  if (auth.user.side === 'buyer') {
+    const saas = useSaasStore();
+    // 直链刷新时 beforeEach 可能早于 App watch 的 bootstrap，先拉齐机构模块配置
+    await saas.ensureWorkspaceLoaded();
+    const buyerOrg = saas.currentBuyerOrg;
+    if (!orgCanAccessBuyerRoute(buyerOrg, to.path)) {
+      ElMessage.error('本机构未开通该业务模块');
+      return defaultHomeRouteForUser(auth.user, buyerOrg);
+    }
   }
 
   return true;
